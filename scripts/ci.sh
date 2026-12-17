@@ -25,6 +25,11 @@ check cargo test --no-fail-fast --features fake-gcs
 check uv run --group dev ruff check .
 check uv run --group dev ruff format --check .
 check uv run --group dev pytest -q -rf "$@"
+# The device checksum's programs as libtpu compiles them for v5p: libtpu is added for this test.
+# The test is in internal/, which the public tree does not have.
+if [ -d internal ]; then
+  check uv run --group dev --with libtpu==0.0.53.1 pytest -q -rf internal/tests/test_checksum_llo.py
+fi
 # The wheels as they ship, tpu_xfer linked against glibc 2.28 (a newer symbol fails its link) and
 # tpu_xfer_jax pure Python, then checked in fresh venvs of each Python they are for. Last: the
 # build sets the pyprojects' versions for its length, which would rebuild .venv's extension under

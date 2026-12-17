@@ -12,7 +12,7 @@ and the device checksum `tpu_xfer.checksum.v1`.
 - `import_pinned`: a slot of a mapped pool as a pinned_host array, without a copy.
 - `put_waves`: puts issued in waves of one per device, a few waves in flight.
 - `device_numa`: each device's TPU PCI function and NUMA node, as far as the host tells them.
-- `checksum` and its kin: the device checksum, and its numpy twin.
+- `checksum` and its kin: the device checksum of an array's bits, and its numpy twin.
 
 The package imports only with the jax, jaxlib and libtpu of `PINS` installed (`check_versions`).
 
@@ -29,6 +29,7 @@ import ctypes
 import functools
 import importlib.metadata
 import json
+import math
 import os
 import queue
 import re
@@ -42,7 +43,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import tpu_xfer
-from jax.sharding import SingleDeviceSharding
+from jax import pallas as pl
+from jax.extend.core import Primitive
+from jax.interpreters import mlir
+from jax.pallas import tpu as pltpu
+from jax.sharding import AbstractDevice, NamedSharding, PartitionSpec, SingleDeviceSharding
 
 # The one jax, jaxlib and libtpu the package runs with. It maps pools with the client's `dma_map`
 # (typed in jaxlib's stubs, described in no jax document), imports pinned host memory as
@@ -984,6 +989,14 @@ class HbmBackend:
 # reduced: a shard's partial sum plus the others' equals the whole array's. The position term
 # makes the sum sensitive to moved, swapped or duplicated elements, not only to changed ones.
 #
+# The bits summed are the element's bits as they lie in memory, every NaN payload and denormal
+# among them: no op of the checksum's programs reads an element as a float, but on a TPU for
+# float16 arrays and narrow float scalars. A v5p's XLA kernels convert each float narrower than 32
+# bits they read to f32 and back, a bitcast to unsigned integers among them, which flushes
+# bfloat16 denormals and quiets its NaNs, so on a TPU such floats are read by a Pallas kernel
+# (`_bit_sums`) through a view of each block as unsigned integers. Mosaic takes no float16
+# operand on a v5p and no scalar, so those are read by XLA there (`_sums`).
+#
 # The checksum is not cryptographic. It is meant to catch logic errors in a transfer (buffers
 # paired out of order, staging reused while in flight, a partial landing, a stale version), each
 # of which changes many elements; two 32-bit lanes leave a 2**-64-order chance that such a change
@@ -1028,26 +1041,66 @@ def _position(shape, starts=None) -> jax.Array:
     return _fmix32(p)
 
 
+def _mixed(w, p) -> tuple:
+    """Each element's terms of the two lanes, of bits `w` (uint32) at mixed positions `p`."""
+    return _fmix32(w ^ p), _fmix32((w * _SEED1) ^ (p >> 16 | p << 16))
+
+
 def _lanes(w, p, valid=None) -> jax.Array:
     """The two lanes summed over elements of bits `w` (uint32) at mixed positions `p`, those where
     `valid` holds (all if None)."""
-    lane0 = _fmix32(w ^ p)
-    lane1 = _fmix32((w * _SEED1) ^ (p >> 16 | p << 16))
+    lane0, lane1 = _mixed(w, p)
     if valid is not None:
         lane0, lane1 = jnp.where(valid, lane0, 0), jnp.where(valid, lane1, 0)
     return jnp.stack([jnp.sum(lane0, dtype=jnp.uint32), jnp.sum(lane1, dtype=jnp.uint32)])
 
 
-@jax.jit
-def checksum(x: jax.Array, starts=None) -> jax.Array:
-    """`x`'s checksum: uint32[2], the same for every sharding and layout of `x`. With `starts` (an
-    index per axis), the checksum of `x` as the part of a larger array that begins at `starts`:
-    the checksums of parts that tile an array sum, modulo 2**32, to the array's."""
-    return _lanes(_words(x), _position(x.shape, starts))
+class _Checksum:
+    """A device checksum's program, `jax.jit` of `_sums`, or for an array sharded over several
+    devices a program per shard (`_sharded_sums`): on a TPU, the sum of a narrow float array is a
+    Pallas kernel, which jax does not partition. `lower` lowers the program that a call on the
+    same array (or a `jax.ShapeDtypeStruct` of its shape, dtype and sharding) runs, so that a call
+    runs the executable that the lowering compiled. The program is given the array's layout
+    (`_order`), where its call or `lower` is given an array or a `jax.ShapeDtypeStruct` that has
+    one."""
+
+    def __init__(self, canonical: bool, doc: str):
+        self.canonical, self.__doc__ = canonical, doc
+        self.jit = jax.jit(functools.partial(_sums, canonical=canonical), static_argnames="order")
+
+    def __call__(self, x: jax.Array, starts=None) -> jax.Array:
+        program, args, kwargs = self._program(x, starts)
+        return program(*args, **kwargs)
+
+    def lower(self, x, starts=None):
+        program, args, kwargs = self._program(x, starts)
+        return program.lower(*args, **kwargs)
+
+    def _program(self, x, starts) -> tuple:
+        """The jitted program that sums `x` at `starts`, and its positional and keyword
+        arguments."""
+        sharding = None if isinstance(x, jax.core.Tracer) else getattr(x, "sharding", None)
+        if (_narrow_float(x.dtype) and isinstance(sharding, NamedSharding)
+                and len(sharding.device_set) > 1):  # fmt: skip
+            program = _sharded_sums(sharding, x.ndim, self.canonical, _order(x))
+            return program, (x, _starts(x.ndim, starts)), {}
+        return self.jit, (x, starts), {"order": _order(x)}
+
+
+def _order(x) -> tuple | None:
+    """The order of the axes of `x`'s layout, major to minor, where `x` (an array or a
+    `jax.ShapeDtypeStruct`) is of a narrow float dtype, has a layout and it is not row-major;
+    else None. A TPU's default layout of a small array or of one whose minor axis is not of whole
+    lanes is often not row-major."""
+    layout = None
+    if _narrow_float(x.dtype) and not isinstance(x, jax.core.Tracer):
+        layout = getattr(getattr(x, "format", None), "layout", None)
+    order = getattr(layout, "major_to_minor", None)
+    return None if order is None or tuple(order) == tuple(range(x.ndim)) else tuple(order)
 
 
 # Per float dtype, the exponent and mantissa masks, the sign bit and the quiet NaN of its bits: a
-# TPU's programs that take or make the dtype flush its denormals to signed zero and make every
+# TPU's programs that compute with the dtype flush its denormals to signed zero and make every
 # NaN the quiet NaN, whatever its sign and payload; transfers keep every bit.
 _CANONICAL = {
     jnp.dtype(jnp.bfloat16): (0x7F80, 0x007F, 0x8000, 0x7FC0),
@@ -1055,11 +1108,11 @@ _CANONICAL = {
 }
 
 
-def _canonical_words(x: jax.Array) -> jax.Array:
-    """`_words` of `x` with each denormal made signed zero and each NaN the quiet NaN, for the
-    float dtypes of `_CANONICAL`; the integer ops that do it keep every other bit."""
-    w = _words(x)
-    masks = _CANONICAL.get(jnp.dtype(x.dtype))
+def _canonical(w, dtype) -> jax.Array:
+    """Bits `w` (uint32) of elements of `dtype` with each denormal made signed zero and each NaN
+    the quiet NaN, for the float dtypes of `_CANONICAL`; the integer ops that do it keep every
+    other bit."""
+    masks = _CANONICAL.get(jnp.dtype(dtype))
     if masks is None:
         return w
     exp, man, sign, nan = (np.uint32(m) for m in masks)
@@ -1068,12 +1121,283 @@ def _canonical_words(x: jax.Array) -> jax.Array:
     return jnp.where((e == exp) & (m != 0), nan, w)
 
 
-@jax.jit
-def canonical_checksum(x: jax.Array, starts=None) -> jax.Array:
-    """`checksum` of `x` with its denormals and NaNs canonicalized (`_canonical_words`): of its
-    values as a TPU's programs leave them, so that an array a TPU program made and the bits it
-    was made from have one sum, on a TPU and on a CPU alike."""
-    return _lanes(_canonical_words(x), _position(x.shape, starts))
+def _sums(x: jax.Array, starts=None, canonical: bool = False, order=None) -> jax.Array:
+    """`checksum` of `x`, or with `canonical`, `canonical_checksum`, for use inside a traced
+    program. `order` is the order of the axes of `x`'s layout, major to minor (`_order`), None
+    for row-major: on a TPU, an array whose layout is not as `order` says is copied into that
+    layout first, by a copy that canonicalizes a narrow float's bits."""
+    # A scalar is read by XLA: no kernel takes a rank 0 operand, and its reshape is a scalar op.
+    if not _narrow_float(x.dtype) or x.ndim == 0:
+        return _xla_sums(x, starts, canonical)
+    if x.size == 0:
+        return jnp.zeros(2, jnp.uint32)
+    return _local_sums(x, _starts(x.ndim, starts), canonical, order)
+
+
+def _starts(ndim: int, starts) -> jax.Array:
+    """`starts` (an index per axis, or None for zeros) as uint32[ndim]."""
+    return jnp.asarray([0] * ndim if starts is None else starts).astype(jnp.uint32)
+
+
+def _narrow_float(dtype) -> bool:
+    """Whether `dtype` is a float narrower than 32 bits that `_bit_sums` reads on a TPU. A v5p's
+    XLA kernels convert every such float to f32 and back wherever they read one. Mosaic takes no
+    float16 operand on a v5p, so a float16 array keeps XLA's reading (`_xla_sums`), whose bits
+    are those the conversion leaves."""
+    dtype = jnp.dtype(dtype)
+    return jnp.issubdtype(dtype, jnp.floating) and dtype.itemsize < 4 and dtype != jnp.float16
+
+
+def _xla_sums(x: jax.Array, starts, canonical: bool) -> jax.Array:
+    """`_sums` in XLA's ops: exact on a CPU for every dtype, and on a TPU for the integers, the
+    32-bit dtypes and none of the narrower floats."""
+    w = _words(x)
+    return _lanes(_canonical(w, x.dtype) if canonical else w, _position(x.shape, starts))
+
+
+def _local_sums(x: jax.Array, starts: jax.Array, canonical: bool, order=None) -> jax.Array:
+    """`_sums` of `x`, a narrow float array of one device (or a shard, in `shard_map`), at
+    `starts` (uint32, one an axis), laid out as `order` says: on a TPU by `_bit_sums`, elsewhere
+    by XLA."""
+    return jax.lax.platform_dependent(
+        x, starts,
+        tpu=functools.partial(_bit_sums, canonical=canonical, order=order),
+        default=functools.partial(_xla_sums, canonical=canonical),
+    )  # fmt: skip
+
+
+@functools.cache
+def _sharded_sums(sharding: NamedSharding, ndim: int, canonical: bool, order=None):
+    """The program that sums an array of rank `ndim` and `sharding` as `_sums` does, called as
+    `(x, starts)` (uint32, one an axis): each device sums its shard at the shard's own starts, and
+    the sums are summed over the mesh axes that shard `x`, so that no device gathers another's
+    shard, each shard laid out as `order` says (`_sums`)."""
+    spec = tuple(sharding.spec) + (None,) * (ndim - len(sharding.spec))
+    names = [() if s is None else (s,) if isinstance(s, str) else tuple(s) for s in spec]
+    summed = tuple(a for axes in names for a in axes)
+    mesh = sharding.mesh
+
+    def per_shard(x, starts):
+        at = []
+        for axes, n in zip(names, x.shape, strict=True):
+            k = jnp.int32(0)
+            for a in axes:
+                k = k * mesh.shape[a] + jax.lax.axis_index(a)
+            at.append(k.astype(jnp.uint32) * np.uint32(n))
+        sums = _sums(x, starts + jnp.asarray(at, jnp.uint32), canonical, order)
+        return jax.lax.psum(sums, summed) if summed else sums
+
+    whole = PartitionSpec()
+    return jax.jit(jax.shard_map(per_shard, mesh=mesh, in_specs=(PartitionSpec(*spec), whole),
+                                 out_specs=whole))  # fmt: skip
+
+
+checksum = _Checksum(False, """`x`'s checksum: uint32[2] of its elements' bits as they lie, the
+    same for every sharding and layout of `x`, and equal to `checksum_host` of the same bytes (on
+    a TPU, but for float16 and for a scalar of a float narrower than 32 bits: `_sums`). With
+    `starts` (an index per axis), the checksum of `x` as the part of a larger array that begins at
+    `starts`: the checksums of parts that tile an array sum, modulo 2**32, to the array's. Inside
+    a traced program on a TPU, a narrow float array must be one device's or a shard in
+    `shard_map` (jax partitions no Pallas kernel), and one that is the program's input in a
+    layout other than row-major is copied by XLA first, which canonicalizes its bits.""")  # fmt: skip
+canonical_checksum = _Checksum(True, """`checksum` of `x` with its denormals and NaNs
+    canonicalized (`_canonical`) by integer ops on its exact bits: of its values as a TPU's
+    programs that compute with them leave them, so that an array such a program made and the bits
+    it was made from have one sum, on a TPU and on a CPU alike.""")  # fmt: skip
+
+# The bytes of a block that `_bit_sums` reads into VMEM at a time (its next block is read while it
+# sums one), a block's most columns, the columns of a chunk (of whole lanes where the block's
+# columns are) and the elements of a 1-D array's chunk, the part of a block it sums at a time in
+# vector registers.
+_SUM_BLOCK_BYTES = 2 << 20
+_SUM_COLS = 4096
+_SUM_CHUNK_COLS = 512
+_SUM_CHUNK = 4096
+# The TensorCores that `_bit_sums`' blocks are split between: a megacore chip's two. A chip of one
+# runs the second half of the grid after the first.
+_SUM_CORES = 2
+
+
+def _sum_blocks(shape: tuple, itemsize: int) -> tuple:
+    """How `_bit_sums` reads an array of `shape` (of rank 1 or more): as (leading axes, rows,
+    columns), a 1-D array as one row; a block's extent along the leading axes merged, the rows and
+    the columns; and a chunk's rows and columns. A block's rows are whole tiles of the array in
+    HBM or all of its rows."""
+    if len(shape) == 1:
+        (n,) = shape
+        tc = min(1 << (n.bit_length() - 1), _SUM_BLOCK_BYTES // itemsize)
+        tc = n if n <= _SUM_CHUNK else tc
+        return ((), 1, n), (1, 1, tc), (1, min(tc, _SUM_CHUNK))
+    *lead, rows, cols = shape
+    tile = 8 * (4 // itemsize)
+    tc = min(cols, _SUM_COLS)
+    cw = math.gcd(tc, _SUM_CHUNK_COLS) if tc % 128 == 0 else tc
+    row_bytes = -(-tc // 128) * 128 * itemsize
+    if rows < tile:
+        tr = ch = rows
+        tb = max(1, min(math.prod(lead), _SUM_BLOCK_BYTES // (tile * row_bytes)))
+    else:
+        tr = min(rows // tile * tile, max(tile, _SUM_BLOCK_BYTES // row_bytes // tile * tile))
+        ch = tile
+        tb = max(1, min(math.prod(lead), _SUM_BLOCK_BYTES // (tr * row_bytes))) if tr == rows else 1
+    return (tuple(lead), rows, cols), (tb, tr, tc), (ch, cw)
+
+
+def _unravel(g, counts: tuple) -> tuple:
+    """Block `g` (int32) of a grid of `counts` blocks, row-major, as its index along each axis."""
+    _, nr, nc = (np.int32(n) for n in counts)
+    return jax.lax.div(g, nr * nc), jax.lax.rem(jax.lax.div(g, nc), nr), jax.lax.rem(g, nc)
+
+
+def _bit_sums_kernel(base_ref, x_ref, out_ref, *, mults, view, block, chunk, canonical):
+    """Adds the lanes of the elements of each block `x_ref` (`_sum_blocks`) to this core's
+    `out_ref`, per lane an element of a chunk. Each block is read through a view of it as unsigned
+    integers, so that no vector op sees a float. `base_ref` holds the positions' term of the
+    starts (int32)."""
+    (lead, rows, cols), (tb, tr, tc), (ch, cw) = view, block, chunk
+    counts = (-(-math.prod(lead) // tb), -(-rows // tr), -(-cols // tc))
+    *lead_mults, m_r, m_c = mults
+    core, step = pl.program_id(0), pl.program_id(1)
+    g = core * pl.num_programs(1) + step
+
+    @pl.when(step == 0)
+    def _():
+        out_ref[...] = jnp.zeros(out_ref.shape, out_ref.dtype)
+
+    @pl.when(g < math.prod(counts))
+    def _():
+        bi, ri, ci = _unravel(g, counts)
+        unsigned = jnp.dtype(f"uint{8 * x_ref.dtype.itemsize}")
+        bits = x_ref if x_ref.ndim == 1 else x_ref.bitcast(unsigned)
+        chunks = (tr // ch) * (tc // cw)
+
+        def lead_row(j, acc):
+            b = bi * tb + j
+            # The positions' term of the leading axes, with the starts'.
+            p0, at = base_ref[0], b
+            for n, m in zip(reversed(lead), reversed(lead_mults), strict=True):
+                p0 = p0 + jax.lax.rem(at, np.int32(n)) * np.uint32(m).view(np.int32)
+                at = jax.lax.div(at, np.int32(n))
+            p0 = p0.astype(jnp.uint32)
+            # 0 for a row of the last block past the leading axes' end, else 1.
+            keep = None if math.prod(lead) % tb == 0 else (b < math.prod(lead)).astype(jnp.uint32)
+
+            def one_chunk(k, acc):
+                r0 = 0 if tr == ch else pl.multiple_of(jax.lax.div(k, tc // cw) * ch, ch)
+                c0 = 0 if tc == cw else pl.multiple_of(jax.lax.rem(k, tc // cw) * cw, cw)
+                if x_ref.ndim == 1:
+                    # Pallas bitcasts no 1-D ref: the loaded vector is bitcast instead.
+                    w = jax.lax.bitcast_convert_type(x_ref[pl.ds(c0, cw)], unsigned)
+                else:
+                    w = bits[j, pl.ds(r0, ch), pl.ds(c0, cw)]
+                w = w.astype(jnp.uint32)
+                if canonical:
+                    w = _canonical(w, x_ref.dtype)
+                col = jax.lax.broadcasted_iota(jnp.uint32, w.shape, w.ndim - 1)
+                col = col + (ci * tc + c0).astype(jnp.uint32)
+                p = p0 + col * m_c
+                valid = col < cols if cols % tc else None
+                if w.ndim == 2:
+                    row = jax.lax.broadcasted_iota(jnp.uint32, w.shape, 0)
+                    row = row + (ri * tr + r0).astype(jnp.uint32)
+                    p = p + row * m_r
+                    if rows % tr:
+                        valid = row < rows if valid is None else valid & (row < rows)
+                lane0, lane1 = _mixed(w, _fmix32(p))
+                if valid is not None:
+                    lane0, lane1 = jnp.where(valid, lane0, 0), jnp.where(valid, lane1, 0)
+                if keep is not None:
+                    lane0, lane1 = lane0 * keep, lane1 * keep
+                return acc[0] + lane0, acc[1] + lane1
+
+            # Two chunks at a time, or a block's rows of one chunk each eight at a time, so that
+            # the hashes' chains of dependent ops interleave.
+            return jax.lax.fori_loop(0, chunks, one_chunk, acc, unroll=min(chunks, 2))
+
+        zeros = jnp.zeros(out_ref.shape[2:], jnp.uint32)
+        unroll = min(tb, 8) if chunks == 1 else 1
+        acc = jax.lax.fori_loop(0, tb, lead_row, (zeros, zeros), unroll=unroll)
+        out_ref[0, 0] += acc[0]
+        out_ref[0, 1] += acc[1]
+
+
+def _bit_sums(x: jax.Array, starts: jax.Array, canonical: bool, order=None, interpret=False):
+    """`_xla_sums` of `x`, an array (of rank 1 or more) of floats narrower than 32 bits on one
+    TPU, at `starts` (uint32, one an axis), by a Pallas kernel (`_bit_sums_kernel`) that reads `x`
+    in blocks through a view of each as unsigned integers: XLA's own bitcast of such floats to
+    integers unpacks them to f32 on a TPU. A Pallas kernel takes its operand row-major, so `x` is
+    taken with its axes in the order of its layout, major to minor (`order`, None for row-major):
+    a transpose that XLA makes a bitcast. Leading axes are merged, which leaves the layout in HBM
+    as it is. The chip's TensorCores each sum half of the blocks. `interpret` runs the kernel in
+    Pallas's interpreter (off TPU)."""
+    order = tuple(range(x.ndim)) if order is None else order
+    x = jnp.transpose(x, order)
+    mults = (0,) * (x.ndim == 1) + tuple(_AXIS[a] for a in order)
+    base = sum((starts[a] + 1) * np.uint32(_AXIS[a]) for a in order)
+    base = jax.lax.bitcast_convert_type(jnp.asarray(base, jnp.uint32), jnp.int32).reshape(1)
+    view, block, chunk = _sum_blocks(x.shape, x.dtype.itemsize)
+    (lead, rows, cols), (tb, tr, tc) = view, block
+    counts = (-(-math.prod(lead) // tb), -(-rows // tr), -(-cols // tc))
+    steps = -(-math.prod(counts) // _SUM_CORES)
+    acc = chunk[1:] if x.ndim == 1 else chunk
+    acc_at = (0,) * len(acc)
+
+    def x_index(core, step, base_ref):
+        g = jnp.minimum(core * steps + step, math.prod(counts) - 1)
+        bi, ri, ci = _unravel(g, counts)
+        return (ci,) if x.ndim == 1 else (bi, ri, ci)
+
+    kernel = functools.partial(_bit_sums_kernel, mults=tuple(np.uint32(m) for m in mults),
+                               view=view, block=block, chunk=chunk, canonical=canonical)  # fmt: skip
+    call = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(_SUM_CORES, steps),
+            in_specs=[pl.BlockSpec((tc,) if x.ndim == 1 else block, x_index)],
+            out_specs=pl.BlockSpec((1, 2, *acc), lambda core, step, base_ref: (core, 0, *acc_at)),
+        ),
+        out_shape=jax.ShapeDtypeStruct(
+            (_SUM_CORES, 2, *acc), jnp.uint32, manual_axis_type=jax.typeof(x).mat
+        ),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "arbitrary")),
+        interpret=interpret,
+        name="bit_sums",
+    )
+    out = _on_target(call, base, x if x.ndim == 1 else x.reshape(-1, rows, cols))
+    return jnp.sum(out.reshape(_SUM_CORES, 2, -1), axis=(0, 2), dtype=jnp.uint32)
+
+
+def _on_target(fn, *args) -> jax.Array:
+    """`fn(*args)` (of one output), traced again where it is lowered, under an abstract mesh whose
+    device is the program's: a Pallas kernel's TPU lowering reads the TPU's version from the
+    abstract mesh's device, and else from the process's default device, a CPU where a program
+    for a TPU is compiled on a CPU host."""
+    (out_aval,) = jax.make_jaxpr(fn)(*args).out_avals
+    return _on_target_p.bind(*args, fn=fn, out_aval=out_aval)
+
+
+def _on_target_lowering(ctx, *args, fn, out_aval):
+    """`_on_target_p`'s lowering: `fn` traced and lowered under the abstract mesh with the device
+    of the module's backend, the client of the devices that the program is compiled for (jax
+    lowers a program of one device with no device assignment). A client's devices are all of one
+    kind. `fn` is traced here, not where `_on_target` is called, since each equation is lowered
+    under the abstract mesh it was traced under."""
+    mesh = jax.sharding.get_abstract_mesh()
+    backend = ctx.module_context.get_backend(optional=True)
+    if backend is not None:
+        d = backend.devices()[0]
+        # Only a TPU device has `num_cores`; a CPU's lowers the kernel for Pallas's interpreter.
+        device = AbstractDevice(d.device_kind, getattr(d, "num_cores", None), d.platform)
+        mesh = mesh.update(abstract_device=device)
+    with jax.sharding.use_abstract_mesh(mesh):
+        return mlir.lower_fun(fn, multiple_results=False)(ctx, *args)
+
+
+_on_target_p = Primitive("on_target")
+_on_target_p.def_impl(lambda *args, fn, out_aval: fn(*args))
+_on_target_p.def_abstract_eval(lambda *avals, fn, out_aval: out_aval)
+mlir.register_lowering(_on_target_p, _on_target_lowering, cacheable=False)
 
 
 def element_sums(words: jax.Array, index: list, valid: jax.Array) -> jax.Array:

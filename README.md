@@ -301,8 +301,8 @@ Exceptions all derive from `tpu_xfer.Error`:
 | `put_waves(puts, in_flight)` | function | `(array, sharding)` puts issued in waves of one per device, a few waves in flight |
 | `device_numa(devices, sys_root="/sys", log_dir=None, wait_s=0.0)` | function | Each device's TPU PCI function and NUMA node, as far as the host tells them; libtpu's log is read only from `log_dir` |
 | `client_create_options(current)` | function | A value of jax's `jax_pjrt_client_create_options` with `CLIENT_OPTIONS` added, for `jax.config.update` before the first device is used |
-| `checksum(x, starts=None)` | function | The device checksum of an array: `uint32[2]`, the same for every sharding and layout; the sums of an array's tiles add up to the array's |
-| `canonical_checksum(x, starts=None)` | function | `checksum` with denormals and NaNs canonicalized as a TPU program leaves them |
+| `checksum(x, starts=None)` | function | The device checksum of an array's bits as they lie in memory, NaN payloads and denormals among them, equal to `checksum_host` of the same bytes (on a TPU, for every array but float16 ones and narrow float scalars): `uint32[2]`, the same for every sharding and layout; the sums of an array's tiles add up to the array's. Called on an array sharded over several devices, it sums each shard on its device. `checksum.lower(x)` lowers the program that a call on `x` runs, so that the call reuses what its compile built, and a program that traces `checksum` compiles for the TPU of its own devices, on a CPU host too. Inside a traced program on a TPU, a bfloat16 or 8-bit float array must be one device's or a shard in `shard_map`, since jax partitions no Pallas kernel |
+| `canonical_checksum(x, starts=None)` | function | `checksum` of the bits with denormals made signed zero and NaNs the quiet NaN (bfloat16 and float32), by integer ops on the exact bits: of the values as a TPU program that computes with them leaves them, the same on every platform |
 | `element_sums(words, index, valid)` | function | Part of an array's checksum from some of its elements, for use inside a traced program |
 | `checksum_host(x, starts=None)` | function | The same checksum in numpy, equal to the device result |
 | `check_versions()`, `PINS` | function, constant | The version check run at import, and the exact `jax`, `jaxlib` and `libtpu` versions it requires |
@@ -390,7 +390,14 @@ These hold in Python and in Rust:
   or lands corrupt. Progress can be watched, and a source can be failed by hand.
 - **End-to-end integrity.** Each descriptor's CRC-32C is taken during the pass that lands its
   bytes. For device memory, the device checksum is computed in the program that writes the bytes.
-  A mismatch names the descriptor.
+  A mismatch names the descriptor. The checksum sums each element's bits as they lie, on a TPU
+  too: there, bfloat16 and the 8-bit floats are read by a Pallas kernel through an unsigned integer
+  view, since a v5p's XLA kernels convert them to f32 and back, which flushes bfloat16 denormals
+  and quiets its NaNs. Mosaic takes no float16 operand on a v5p and no scalar, so the checksum of
+  a float16 array or of a narrow float scalar on a TPU is still of the bits XLA's conversion
+  leaves. An array passed to `checksum` is read in its own layout; inside a traced program, one
+  that is the program's input in a layout other than row-major is first copied by XLA, and that
+  copy flushes and quiets as well.
 - **Completion, cancel, deadlines, admission and notifications** on every request.
 - **NUMA-aware.** Pinned pools are placed on the TPUs' node. Worker threads are pinned per node and
   copy on the node of the memory they read. Large copies use non-temporal stores.
