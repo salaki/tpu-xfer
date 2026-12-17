@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use tpu-xfer, please cite it as below."
+type: software
+title: tpu-xfer
+abstract: "A data-movement library for TPU hosts."
+version: 0.0.1
+license: Apache-2.0
+authors:
+  - name: "nicko"
+    email: ubangbangwo@gmail.com
+repository-code: "https://github.com/salaki/tpu-xfer"

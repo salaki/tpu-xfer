@@ -1,0 +1,5 @@
+tpu-xfer
+Copyright 2026 nicko
+
+This product includes software developed as part of tpu-xfer, a data-movement library for TPU
+hosts, licensed under the Apache License, Version 2.0 (see LICENSE).

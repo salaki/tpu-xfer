@@ -1,0 +1,48 @@
+[package]
+name = "tpu-xfer"
+version = "0.0.1"
+edition = "2021"
+# The toolchain `rust-toolchain.toml` pins.
+rust-version = "1.99.1"
+license = "Apache-2.0"
+publish = false
+# `internal/` holds the benches, design notes and checks that run only where the library is
+# developed. The crate leaves it out, and so does the sdist, which ships the crate's files.
+exclude = ["/internal"]
+
+[lib]
+name = "tpu_xfer"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# The object backend: objects of GCS and of local directories, through object_store.
+gcs = ["dep:base64", "dep:fastrand", "dep:http", "dep:http-body-util", "dep:object_store"]
+# `object::fake`, a fake GCS, for the tests of code that reads GCS.
+fake-gcs = ["gcs"]
+# The PyO3 bindings, the `tpu_xfer` Python package's extension. Enabled only by the maturin
+# build (pyproject.toml), so `cargo test` never links against libpython.
+python = ["dep:pyo3", "gcs"]
+
+[dependencies]
+async-trait = "0.1.92"
+base64 = { version = "0.22.1", optional = true }
+bytes = "1.12.1"
+crc32c = "=0.6.8"
+fastrand = { version = "2.5.0", optional = true }
+futures = "0.3.34"
+http = { version = "1.5.0", optional = true }
+http-body-util = { version = "0.1.5", optional = true }
+libc = "0.2.191"
+object_store = { version = "0.14.2", features = ["gcp"], optional = true }
+pyo3 = { version = "0.30.1", features = ["abi3-py312"], optional = true }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+fastrand = "2.5.0"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["test-util"] }
+
+[workspace]

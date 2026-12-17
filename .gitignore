@@ -1,0 +1,7 @@
+/target
+/dist
+.venv/
+__pycache__/
+*.pyc
+# maturin's editable install writes the extension into the package directory.
+/python/tpu_xfer/*.so

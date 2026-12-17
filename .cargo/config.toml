@@ -1,0 +1,4 @@
+[env]
+# The interpreter PyO3 builds the `python` feature against: the repo's uv venv, never whatever
+# `python3` comes first on PATH. An exported PYO3_PYTHON wins.
+PYO3_PYTHON = { value = ".venv/bin/python", relative = true }

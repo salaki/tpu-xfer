@@ -1,0 +1,19 @@
+[project]
+name = "tpu-xfer-jax"
+version = "0.0.1"
+requires-python = ">=3.12,<3.14"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "CITATION.cff"]
+# The one jax and jaxlib the client runs with (`PINS`, checked at import).
+dependencies = ["jax==0.12.1", "jaxlib==0.12.1", "tpu-xfer==0.0.1", "numpy>=1.26"]
+
+[project.optional-dependencies]
+# A CPU host has no libtpu, and the client checks libtpu's version only where it is installed.
+tpu = ["libtpu==0.0.53.1"]
+
+[build-system]
+requires = ["uv_build>=0.12,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+tpu-xfer = { workspace = true }
