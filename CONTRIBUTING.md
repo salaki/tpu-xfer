@@ -5,11 +5,21 @@ says how to build and test the code, what a pull request needs, and how pull req
 
 ## How changes reach `main`
 
+Contributions come from forks:
+
+1. Fork `salaki/tpu-xfer`.
+2. Create a topic branch in your fork.
+3. Open a pull request from your fork's branch against `main`.
+4. Keep the branch up to date by merging or rebasing upstream `main` into it in your fork.
+
+Only the maintainer can create, push or delete branches in `salaki/tpu-xfer` itself, so every
+other pull request comes from a fork.
+
 - Every change to `main` lands through a pull request. Nobody pushes to `main` directly,
   force-pushes it or deletes it.
 - CI (`.github/workflows/ci.yml`) must pass on the pull request, and the branch must be up to date
   with `main` before it merges. If `main` has moved on, use **Update branch** on the pull request,
-  or merge or rebase `main` into your branch yourself, and CI runs again.
+  or merge or rebase upstream `main` into your fork's branch yourself, and CI runs again.
 - A pull request from anyone but the maintainer, @salaki, needs the maintainer's approval.
   `.github/CODEOWNERS` makes the maintainer the code owner of every path. An approval is dismissed
   when new commits are pushed, and every review conversation must be resolved before the merge.

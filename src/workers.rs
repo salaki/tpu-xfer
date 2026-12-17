@@ -103,12 +103,16 @@ mod tests {
 
     #[test]
     fn a_nodes_workers_are_pinned_to_a_core_each_and_fall_back_to_the_nodes_cpus() {
-        // A fake node of this host's first 4 allowed CPUs (ascending), as 2 cores of 2
-        // hyperthreads.
+        // A fake node of this host's first allowed CPUs (ascending), as 2 cores: of 2
+        // hyperthreads each where 4 CPUs are allowed, of 1 each where only 2 are, as on a 2-CPU
+        // CI runner.
         let mine = crate::topology::allowed_cpus();
-        assert!(mine.len() >= 4, "{mine:?}");
+        assert!(mine.len() >= 2, "{mine:?}");
+        let cpus = &mine[..if mine.len() >= 4 { 4 } else { 2 }];
         let sys = tempfile::tempdir().unwrap();
-        let (a, b) = ([mine[0], mine[2]], [mine[1], mine[3]]);
+        // A core's hyperthreads numbered apart, as a host numbers them.
+        let a: Vec<usize> = cpus.iter().step_by(2).copied().collect();
+        let b: Vec<usize> = cpus.iter().skip(1).step_by(2).copied().collect();
         crate::topology::fake::cores(sys.path(), 0, &[&a, &b]);
         let t = Topology::read_from(sys.path(), &mine);
         // Each of a node's workers runs one of the jobs, which wait for each other, and reports
@@ -133,8 +137,8 @@ mod tests {
         };
         // The CPUs ascending, each core's and the cores by their first.
         assert_eq!(pinned(2), [a, b]);
-        // 3 workers on 2 cores: each on all 4 CPUs.
-        assert_eq!(pinned(3), vec![mine[..4].to_vec(); 3]);
+        // 3 workers on 2 cores: each on all the node's CPUs.
+        assert_eq!(pinned(3), vec![cpus.to_vec(); 3]);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 
 ## Checklist
 
+- [ ] This pull request is from a branch of my fork of `salaki/tpu-xfer`.
 - [ ] Changed behaviour comes with a test, or this description says why none is needed.
 - [ ] `scripts/ci.sh` passes locally, or at least `cargo fmt`, `cargo clippy -D warnings` and
       `ruff` are clean (CI runs them all).
