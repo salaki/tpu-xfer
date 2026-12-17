@@ -1,0 +1,97 @@
+# The checks of scripts/ci.sh, split into three jobs that run at once: the Rust checks, the Python
+# checks and the wheels. A change to scripts/ci.sh's checks needs the same change here.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run of its previous push; runs on main all finish.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # uv's own CPython, never the runner's: the interpreter the wheels and the tests see is the one
+  # uv.lock and .python-version name, on any runner image.
+  UV_PYTHON_PREFERENCE: only-managed
+
+jobs:
+  rust:
+    name: rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the channel and components rust-toolchain.toml pins.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.5"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      # The python feature's PyO3 build reads the interpreter at .venv/bin/python
+      # (.cargo/config.toml); clippy needs no packages in it.
+      - run: uv venv
+      - name: Cargo.lock is what cargo resolves
+        run: cargo metadata --format-version 1 > /dev/null && git diff --exit-code -- Cargo.lock
+      - name: THIRD_PARTY_LICENSES is what Cargo.lock gives
+        run: scripts/third_party_licenses.sh --check
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --features fake-gcs -- -D warnings
+      - run: cargo clippy --all-targets --features python -- -D warnings
+      # The object backend's tests run against the fake GCS.
+      - run: cargo test --no-fail-fast --features fake-gcs
+
+  python:
+    name: python
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.5"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      # Builds the tpu_xfer extension into .venv.
+      - run: scripts/sync.sh
+      - run: uv run --group dev ruff check .
+      - run: uv run --group dev ruff format --check .
+      # Skipped here, by their own conditions: the test that needs libtpu, and the test that needs
+      # 8 CPUs to pin to. -rs lists them with their reasons.
+      - run: uv run --group dev pytest -q -rfs -n auto python/tests
+
+  wheels:
+    name: wheels
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.5"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      # build_xfer_wheel.sh builds against `uv python find 3.12`, which finds only an installed one.
+      - run: uv python install 3.12
+      # Both wheels, each checked in fresh venvs of Python 3.12 and 3.13.
+      - run: scripts/build_xfer_wheel.sh "$(git rev-parse HEAD)" dist
+      - run: uvx --from 'maturin>=1.15,<2' maturin sdist -o dist

@@ -562,18 +562,9 @@ from its first connect ran at 13.1 GB/s in the same job.
 
 ## Contributing
 
-Contributions are welcome. Before opening a pull request:
-
-```sh
-uv sync --group dev   # the dev environment, with the extension built into .venv
-scripts/ci.sh         # rustfmt, clippy, the Rust tests, ruff, pytest, and both wheels
-```
-
-- Every test runs on CPU: the crate's unit and integration tests, and the Python tests on CPU jax.
-  A change to an HBM path should also be checked on a TPU host.
-- Match the existing style: `cargo fmt`, `cargo clippy`, and `ruff` with a line length of 100.
-- A change to anything sent between agents must bump `WIRE_VERSION`.
-- The surface may change before 0.1. Additions are preferred over changes.
+Contributions are welcome. `CONTRIBUTING.md` says how to build and test the code, what a pull
+request needs and how pull requests merge. Report a vulnerability privately, as `SECURITY.md`
+describes.
 
 ## How to cite
 
