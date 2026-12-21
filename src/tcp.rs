@@ -1762,8 +1762,8 @@ mod tests {
             assert!(got == bytes(n, uuid));
         }
         let n = 3 * MIN_STRIPE_BYTES as u64;
-        assert_eq!(one.sent_by_addr(), HashMap::from([(ip("127.0.0.1"), n)]));
-        assert_eq!(two.sent_by_addr(), HashMap::from([(ip("127.0.0.2"), 5)]));
+        sent_eventually(&one, &HashMap::from([(ip("127.0.0.1"), n)])).await;
+        sent_eventually(&two, &HashMap::from([(ip("127.0.0.2"), 5)])).await;
         let received = HashMap::from([(ip("127.0.0.2"), n + 5)]);
         assert_eq!(client.received_by_addr(), received);
     }

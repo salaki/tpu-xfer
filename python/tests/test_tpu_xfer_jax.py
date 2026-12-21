@@ -1,13 +1,14 @@
 """tpu_xfer's HBM client, the package `tpu_xfer_jax`, its backend (`HbmBackend`) as an agent's
 backend, on CPU devices (whose pinned_host memory takes the same puts as a TPU's): pinned pools
 into device regions and back, checked by the device checksum taken where the bytes land, a part
-of a region written in place, and the agent's pools registered for DMA with the devices' client;
+of a region written in place, the agent's pools and rings allocated by the backend as pinned_host
+arrays of each device's, the pinned memory it did not allocate, or allocated for another device,
+moved through the device's own ring;
 each device's TPU PCI function and NUMA node, from fake sysfs trees and libtpu logs; the jax,
 jaxlib and libtpu versions the package imports with and requires; and the core package, which
 imports and requires no jax. CPU has no kDLTPUHost import: a copy into pinned_host memory stands
-in for it."""
+in for it, which refuses, as libtpu does, a slot of memory not allocated for its device."""
 
-import gc
 import importlib.metadata
 import os
 import subprocess
@@ -24,10 +25,22 @@ from jax.sharding import NamedSharding, SingleDeviceSharding
 from jax.sharding import PartitionSpec as P
 from packaging.requirements import Requirement
 
+# libtpu's refusal of an import of host memory that no DMA mapping of the device holds whole.
+UNMAPPED = (
+    "data must be already DMA mapped for the given location and contiguous within a single DMA "
+    "mapped buffer"
+)
+
 
 def _imported(slot, device):
-    """CPU's stand-in for `xjax.import_pinned`: `slot` copied into `device`'s pinned_host
-    memory."""
+    """CPU's stand-in for `xjax.import_pinned`: `slot` copied into `device`'s pinned_host memory.
+    As libtpu does on v5p, it refuses a slot that does not lie within one pinned_host array of
+    `device`'s: a device's DMA reaches only the pinned memory allocated for it."""
+    at, end = slot.ctypes.data, slot.ctypes.data + slot.nbytes
+    if not any(x.sharding.memory_kind == "pinned_host" and x.devices() == {device}
+               and x.unsafe_buffer_pointer() <= at <= end <= x.unsafe_buffer_pointer() + x.nbytes
+               for x in jax.live_arrays() if not x.is_deleted()):  # fmt: skip
+        raise RuntimeError(UNMAPPED)
     return jax.device_put(np.array(slot), SingleDeviceSharding(device, memory_kind="pinned_host"))
 
 
@@ -55,16 +68,16 @@ def test_a_pool_moves_into_device_memory_checked_where_it_lands_and_back():
     agent = xfer.Agent("a")
     hbm = _hbm()
     agent.add_backend(hbm)
-    n = 64 << 10
+    n, d = 64 << 10, jax.devices()[0]
     want = _words(n, 0)
-    up = agent.alloc_pinned(4 * n, piece_bytes=4 * n)
+    up = agent.alloc_pinned(4 * n, piece_bytes=4 * n, device=d)
     xfer.host_array(up, np.uint32)[:] = want
-    x = jax.device_put(np.zeros(n, np.uint32), jax.devices()[0])
+    x = jax.device_put(np.zeros(n, np.uint32), d)
     (region,) = agent.register_device(x)
     assert (region.kind, region.nbytes) == ("device", 4 * n)
     agent.request(up.descs(chunk_bytes=n), _summed(region, want, 4)).post().wait()
     np.testing.assert_array_equal(np.asarray(region.owner.array), want)
-    down = agent.alloc_pinned(4 * n, piece_bytes=4 * n)
+    down = agent.alloc_pinned(4 * n, piece_bytes=4 * n, device=d)
     agent.request(region.descs(chunk_bytes=2 * n), down.descs(chunk_bytes=2 * n)).post().wait()
     np.testing.assert_array_equal(xfer.host_array(down, np.uint32), want)
     assert hbm.thread.name == "tpu-xfer-hbm-puts"
@@ -90,7 +103,7 @@ def test_a_backend_imports_each_slot_it_moves_into_a_device_by_the_import_it_is_
     agent.add_backend(xjax.HbmBackend(import_pinned=imported))
     n = 16 << 10
     want = _words(n, 9)
-    src = agent.alloc_pinned(4 * n, piece_bytes=4 * n)
+    src = agent.alloc_pinned(4 * n, piece_bytes=4 * n, device=jax.devices()[0])
     xfer.host_array(src, np.uint32)[:] = want
     (region,) = agent.register_device(jax.device_put(np.zeros(n, np.uint32), jax.devices()[0]))
     agent.request(src.descs(chunk_bytes=2 * n), region.descs(chunk_bytes=2 * n)).post().wait()
@@ -131,7 +144,7 @@ def test_a_move_out_of_a_device_lands_in_its_slot_by_a_program_aliasing_the_dona
     n, d = 16 << 10, jax.devices()[0]
     want = _words(n, 10)
     (region,) = agent.register_device(jax.device_put(want, d))
-    down = agent.alloc_pinned(12 * n, piece_bytes=4 * n)
+    down = agent.alloc_pinned(12 * n, piece_bytes=4 * n, device=d)
     host = xfer.host_array(down, np.uint32)
     host[:] = 0
     # Across the second and third pieces, a quarter of the region a move, none crossing a piece.
@@ -160,7 +173,7 @@ def test_a_move_out_of_a_device_whose_output_is_not_its_slot_is_copied_into_it_a
     n, d = 16 << 10, jax.devices()[0]
     want = _words(n, 11)
     (region,) = agent.register_device(jax.device_put(want, d))
-    down = agent.alloc_pinned(12 * n, piece_bytes=4 * n)
+    down = agent.alloc_pinned(12 * n, piece_bytes=4 * n, device=d)
     host = xfer.host_array(down, np.uint32)
     host[:] = 0xA5A5A5A5
     before = hbm.counters["slot_copies"]
@@ -196,7 +209,7 @@ def test_a_part_of_a_device_region_is_written_in_place_and_the_rest_kept():
     n = 4 << 10
     before, part = _words(n, 1), _words(n // 2, 2)
     (region,) = agent.register_device(jax.device_put(before, jax.devices()[0]))
-    src = agent.alloc_pinned(2 * n, piece_bytes=2 * n)
+    src = agent.alloc_pinned(2 * n, piece_bytes=2 * n, device=jax.devices()[0])
     xfer.host_array(src, np.uint32)[:] = part
     half = region.desc(2 * n, 2 * n)
     agent.request(src.descs(), xfer.DescList([half])).post().wait()
@@ -225,16 +238,16 @@ def test_a_region_indexed_by_int64_offsets_moves_both_ways_checked_where_it_land
     monkeypatch.setattr(xjax, "_INT32_WORDS", 4 << 10)
     agent, hbm = xfer.Agent("a"), _hbm()
     agent.add_backend(hbm)
-    n = 64 << 10
+    n, d = 64 << 10, jax.devices()[0]
     want = _words(n, 21)
-    src = agent.alloc_pinned(4 * n, piece_bytes=4 * n)
+    src = agent.alloc_pinned(4 * n, piece_bytes=4 * n, device=d)
     xfer.host_array(src, np.uint32)[:] = want
-    (region,) = agent.register_device(jax.device_put(np.zeros(n, np.uint32), jax.devices()[0]))
+    (region,) = agent.register_device(jax.device_put(np.zeros(n, np.uint32), d))
     agent.request(src.descs(chunk_bytes=n), _summed(region, want, 4)).post().wait()
     np.testing.assert_array_equal(np.asarray(region.owner.array), want)
     # The four descriptors, adjacent in one piece, put and written as one move.
     assert (hbm.counters["waves"], hbm.counters["writes"]) == (1, 1)
-    down = agent.alloc_pinned(4 * n, piece_bytes=4 * n)
+    down = agent.alloc_pinned(4 * n, piece_bytes=4 * n, device=d)
     agent.request(region.descs(chunk_bytes=n), down.descs(chunk_bytes=n)).post().wait()
     np.testing.assert_array_equal(xfer.host_array(down, np.uint32), want)
     summed = _summed(region, want, 4)
@@ -269,56 +282,182 @@ def test_each_addressable_shard_is_a_region_and_only_whole_pages_of_uint32_are()
             agent.register_device(jax.device_put(bad, jax.devices()[0]))
 
 
-class _Client:
-    """A devices' client that records the ranges registered for DMA."""
+class _Allocating(xjax.HbmBackend):
+    """An `HbmBackend` that imports slots by CPU's stand-in and records the pinned memory it
+    allocates and the slots it imports, each as `(address, bytes, device)`."""
 
-    def __init__(self):
-        self.mapped, self.unmapped = [], []
+    def __init__(self, **kw):
+        self.allocated, self.imported = [], []
+        super().__init__(import_pinned=self._import, **kw)
 
-    def dma_map(self, addr, size):
-        self.mapped.append((addr, size))
+    def alloc_pinned(self, nbytes: int, node, device: int):
+        address, owner = super().alloc_pinned(nbytes, node, device)
+        (on,) = owner.devices()
+        assert on.id == device, (on, device)
+        self.allocated.append((address, nbytes, on))
+        return address, owner
 
-    def dma_unmap(self, addr):
-        self.unmapped.append(addr)
+    def _import(self, slot, device):
+        self.imported.append((slot.ctypes.data, slot.nbytes, device))
+        return _imported(slot, device)
+
+    def owns(self, address: int, nbytes: int, device) -> bool:
+        """Whether `nbytes` at `address` lie in memory the backend allocated for `device`."""
+        return any(a <= address and address + nbytes <= a + n and d == device
+                   for a, n, d in self.allocated)  # fmt: skip
 
 
-def test_the_agents_pools_are_registered_for_dma_piece_by_piece_until_they_go():
-    agent, client = xfer.Agent("a"), _Client()
-    agent.add_backend(_hbm(client=client))
-    pool = agent.alloc_pinned(3 << 20, piece_bytes=1 << 20)
-    # Foreign pinned memory is mapped by whoever made it.
-    buf = np.zeros(1 << 20, np.uint8)
-    foreign = agent.register_host_ptr(buf.ctypes.data, buf.nbytes, owner=buf, pinned=True)
-    assert foreign.kind == "pinned"
-    n = 1 << 18
-    want = _words(n, 4)
-    xfer.host_array(pool, np.uint32)[n : 2 * n] = want
-    (region,) = agent.register_device(jax.device_put(np.zeros(n, np.uint32), jax.devices()[0]))
-    agent.request(xfer.DescList([pool.desc(1 << 20, 1 << 20)]), region.descs()).post().wait()
+def _hops(report: dict) -> list:
+    return [h["backend"] for h in report["hops"]]
+
+
+def test_the_agents_pools_and_rings_are_pinned_host_arrays_that_the_backend_allocates():
+    agent, hbm = xfer.Agent("a"), _Allocating()
+    agent.add_backend(hbm)
+    n, d = 64 << 10, jax.devices()[0]
+    pool = agent.alloc_pinned(4 * n, piece_bytes=2 * n, device=d)
+    # A 1-D uint32 pinned_host array of the device's, which the region keeps, the region within
+    # it.
+    array = pool.owner
+    assert isinstance(array, jax.Array) and array.sharding.memory_kind == "pinned_host"
+    assert (array.ndim, array.dtype, array.devices()) == (1, np.uint32, {d})
+    at = (pool.address - array.unsafe_buffer_pointer()) // 4
+    assert pool.address % 4096 == 0 and 0 <= at and at + n <= array.shape[0]
+    assert hbm.allocated == [(pool.address, pool.nbytes, d)]
+    # The host writes the array's memory through the region.
+    want = _words(n, 30)
+    xfer.host_array(pool, np.uint32)[:] = want
+    np.testing.assert_array_equal(np.asarray(array)[at : at + n], want)
+    # The pool moves into its device and back in one hop each.
+    (region,) = agent.register_device(jax.device_put(np.zeros(n, np.uint32), d))
+    report = agent.request(pool.descs(chunk_bytes=n), _summed(region, want, 4)).post().wait()
+    assert _hops(report) == ["hbm"]
     np.testing.assert_array_equal(np.asarray(region.owner.array), want)
-    addr = pool.address
-    assert client.mapped == [(addr + k * (1 << 20), 1 << 20) for k in range(3)]
-    # Unregistered once the pool and every request on it are gone.
-    del pool, region
-    gc.collect()
-    deadline = time.monotonic() + 30
-    while len(client.unmapped) < 3:
-        assert time.monotonic() < deadline, client.unmapped
-        time.sleep(0.01)
-    assert client.unmapped == [addr + k * (1 << 20) for k in range(3)]
+    xfer.host_array(pool, np.uint32)[:] = 0
+    report = agent.request(region.descs(chunk_bytes=n), pool.descs(chunk_bytes=n)).post().wait()
+    assert _hops(report) == ["hbm"]
+    np.testing.assert_array_equal(xfer.host_array(pool, np.uint32), want)
+    # Pageable memory moves in through a ring that the backend allocated too.
+    want = _words(n, 31)
+    src = agent.register_host(want.view(np.uint8))
+    up = agent.request(src.descs(chunk_bytes=n), region.descs(chunk_bytes=n), chunk_bytes=n)
+    assert _hops(up.post().wait()) == ["memcpy", "hbm"]
+    np.testing.assert_array_equal(np.asarray(region.owner.array), want)
+    assert len(hbm.allocated) == 2
+    assert hbm.imported and all(hbm.owns(*s) for s in hbm.imported), hbm.imported
+
+
+def test_pinned_memory_the_backend_did_not_allocate_moves_to_and_from_devices_through_its_ring():
+    """A pool made before the backend was added, a pool made for no device after it, and pinned
+    memory registered by its address, are memory the backend did not allocate: their moves to and
+    from a device run through a ring of the backend's own memory, which is all that the device's
+    moves touch."""
+    agent = xfer.Agent("a")
+    n = 64 << 10
+    early = agent.alloc_pinned(4 * n, piece_bytes=4 * n)
+    hbm = _Allocating()
+    agent.add_backend(hbm)
+    own = agent.alloc_pinned(4 * n, piece_bytes=4 * n)
+    buf = np.zeros(n, np.uint32)
+    foreign = agent.register_host_ptr(buf.ctypes.data, buf.nbytes, owner=buf, pinned=True)
+    assert (early.kind, own.kind, foreign.kind) == ("pinned", "pinned", "pinned")
+    (region,) = agent.register_device(jax.device_put(np.zeros(n, np.uint32), jax.devices()[0]))
+    for seed, pinned in enumerate((early, own, foreign)):
+        want = _words(n, 40 + seed)
+        xfer.host_array(pinned, np.uint32)[:] = want
+        up = agent.request(pinned.descs(chunk_bytes=n), _summed(region, want, 4), chunk_bytes=n)
+        assert _hops(up.post().wait()) == ["memcpy", "hbm"]
+        np.testing.assert_array_equal(np.asarray(region.owner.array), want)
+        xfer.host_array(pinned, np.uint32)[:] = 0
+        down = agent.request(
+            region.descs(chunk_bytes=n), pinned.descs(chunk_bytes=n), chunk_bytes=n
+        )
+        assert _hops(down.post().wait()) == ["hbm", "memcpy"]
+        np.testing.assert_array_equal(xfer.host_array(pinned, np.uint32), want)
+    assert hbm.imported and all(hbm.owns(*s) for s in hbm.imported), hbm.imported
+    # A ring named for a device's moves is memory the backend allocated for the device, too.
+    for ring in (early, own, agent.alloc_pinned(n, piece_bytes=n, device=jax.devices()[1])):
+        with pytest.raises(xfer.Invalid, match="ring"):
+            agent.request(foreign.descs(), region.descs(), chunk_bytes=n, ring=ring)
+
+
+def test_a_pool_pinned_for_one_device_moves_to_and_from_another_through_that_devices_ring():
+    """A device's DMA reaches only the pinned memory allocated for it, as the stand-in import
+    enforces: a pool the backend allocated for device 0 moves into device 1 and back through a
+    ring of the backend's memory for device 1, and into device 0 in one hop. No slot is imported
+    on a device it was not allocated for."""
+    agent, hbm = xfer.Agent("a"), _Allocating()
+    agent.add_backend(hbm)
+    d0, d1 = jax.devices()[:2]
+    n = 64 << 10
+    pool = agent.alloc_pinned(4 * n, piece_bytes=4 * n, device=d0)
+    (own,) = agent.register_device(jax.device_put(np.zeros(n, np.uint32), d0))
+    (other,) = agent.register_device(jax.device_put(np.zeros(n, np.uint32), d1))
+    for seed, (region, hops) in enumerate(((own, ["hbm"]), (other, ["memcpy", "hbm"]))):
+        want = _words(n, 60 + seed)
+        xfer.host_array(pool, np.uint32)[:] = want
+        up = agent.request(pool.descs(chunk_bytes=n), _summed(region, want, 4), chunk_bytes=n)
+        assert _hops(up.post().wait()) == hops, region
+        np.testing.assert_array_equal(np.asarray(region.owner.array), want)
+        xfer.host_array(pool, np.uint32)[:] = 0
+        down = agent.request(region.descs(chunk_bytes=n), pool.descs(chunk_bytes=n), chunk_bytes=n)
+        assert _hops(down.post().wait()) == hops[::-1], region
+        np.testing.assert_array_equal(xfer.host_array(pool, np.uint32), want)
+    assert {d for *_, d in hbm.imported} == {d0, d1}
+    assert all(hbm.owns(*s) for s in hbm.imported), (hbm.imported, hbm.allocated)
+
+
+def test_each_devices_ring_and_pool_is_allocated_for_that_device():
+    """Pageable memory moves into four devices through rings, one per device, each allocated for
+    its device, which every slot imported on the device lies in; and a pool made for a device is
+    a pinned_host array of that device's."""
+    agent, hbm = xfer.Agent("a"), _Allocating()
+    agent.add_backend(hbm)
+    devices = jax.devices()[:4]
+    n = 16 << 10
+    want = [_words(n, 70 + i) for i in range(len(devices))]
+    regions = [r for d in devices
+               for r in agent.register_device(jax.device_put(np.zeros(n, np.uint32), d))]  # fmt: skip
+    src = agent.register_host(np.concatenate(want).view(np.uint8))
+    dst = sum((r.descs(chunk_bytes=n) for r in regions[1:]), regions[0].descs(chunk_bytes=n))
+    up = agent.request(src.descs(chunk_bytes=n), dst, chunk_bytes=n)
+    assert _hops(up.post().wait()) == ["memcpy", "hbm"]
+    for r, w in zip(regions, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(r.owner.array), w)
+    assert sorted(d.id for *_, d in hbm.allocated) == [d.id for d in devices], hbm.allocated
+    assert {d for *_, d in hbm.imported} == set(devices)
+    assert all(hbm.owns(*s) for s in hbm.imported), (hbm.imported, hbm.allocated)
+    pools = {d: agent.alloc_pinned(n, piece_bytes=n, device=d) for d in devices}
+    assert all(p.owner.devices() == {d} for d, p in pools.items()), pools
+
+
+def test_an_agents_ring_holds_its_ring_slots_per_device_beside_its_lookahead():
+    n = 16 << 10
+    sizes = {}
+    for k in (2, 5):
+        agent, hbm = xfer.Agent("a", ring_slots_per_device=k), _Allocating()
+        agent.add_backend(hbm)
+        (region,) = agent.register_device(jax.device_put(np.zeros(n, np.uint32), jax.devices()[0]))
+        src = agent.register_host(_words(n, 50 + k).view(np.uint8))
+        agent.request(src.descs(), region.descs(), chunk_bytes=4 * n).post().wait()
+        ((_, sizes[k], _),) = hbm.allocated
+    # Slots of the chunk's bytes, as many more as the agent takes for the ring's one device.
+    assert sizes[5] - sizes[2] == 3 * 4 * n, sizes
+    with pytest.raises(xfer.Invalid, match="ring_slots_per_device"):
+        xfer.Agent("a", ring_slots_per_device=0)
 
 
 def test_shards_cut_unlike_the_pools_pieces_move_both_ways_checked_by_their_own_sums():
-    # As a TPU host's: two shards of 67 descriptors and a short tail each, a
-    # pool whose pieces end in a shorter descriptor every 17, the cuts of the two meeting nowhere
-    # past the first shard's start.
+    # As a TPU host's: shards of 67 descriptors and a short tail each, each in a pool of its
+    # device's whose pieces end in a shorter descriptor every 17, the cuts of the two meeting
+    # nowhere past the shard's start.
     agent = xfer.Agent("a")
     agent.add_backend(_hbm())
     cut, tail, odd = 3 << 12, 1 << 12, 2 << 12
     shard, piece = 67 * cut + tail, 16 * cut + odd
-    n = 2 * shard
+    devices = jax.devices()[:2]
     want = [_words(shard // 4, 5 + i) for i in range(2)]
-    regions = [r for d in jax.devices()[:2]
+    regions = [r for d in devices
                for r in agent.register_device(jax.device_put(np.zeros(shard // 4, np.uint32), d))]  # fmt: skip
 
     def summed(region, words):
@@ -328,22 +467,30 @@ def test_shards_cut_unlike_the_pools_pieces_move_both_ways_checked_by_their_own_
             for d in region.descs(chunk_bytes=cut)
         ])  # fmt: skip
 
+    def pools():
+        return [agent.alloc_pinned(-(-shard // piece) * piece, piece_bytes=piece, device=d)
+                for d in devices]  # fmt: skip
+
     dst = summed(regions[0], want[0]) + summed(regions[1], want[1])
-    pool = agent.alloc_pinned(-(-n // piece) * piece, piece_bytes=piece)
-    xfer.host_array(pool, np.uint32)[: n // 4] = np.concatenate(want)
-    src = pool.descs(0, n, chunk_bytes=cut)
+    up = pools()
+    for pool, w in zip(up, want, strict=True):
+        xfer.host_array(pool, np.uint32)[: shard // 4] = w
+    src = up[0].descs(0, shard, chunk_bytes=cut) + up[1].descs(0, shard, chunk_bytes=cut)
     assert [src[i].nbytes for i in range(17)] == [cut] * 16 + [odd]
     agent.request(src, dst).post().wait()
     for r, w in zip(regions, want, strict=True):
         np.testing.assert_array_equal(np.asarray(r.owner.array), w)
-    down = agent.alloc_pinned(-(-n // piece) * piece, piece_bytes=piece)
+    down = pools()
     dev = regions[0].descs(chunk_bytes=cut) + regions[1].descs(chunk_bytes=cut)
-    agent.request(dev, down.descs(0, n, chunk_bytes=cut)).post().wait()
-    np.testing.assert_array_equal(xfer.host_array(down, np.uint32)[: n // 4], np.concatenate(want))
-    # A device sum is checked over its own descriptor's bytes, which cross a cut of the pool's.
+    host = down[0].descs(0, shard, chunk_bytes=cut) + down[1].descs(0, shard, chunk_bytes=cut)
+    agent.request(dev, host).post().wait()
+    for pool, w in zip(down, want, strict=True):
+        np.testing.assert_array_equal(xfer.host_array(pool, np.uint32)[: shard // 4], w)
+    # A device sum is checked over its own descriptor's bytes, which cross a cut of the pool's:
+    # the second shard's 17th descriptor, across the end of its pool's first piece.
     bad = [dst[i] for i in range(len(dst))]
-    bad[70] = bad[70].with_sum(device_sum=(1, 2))
-    with pytest.raises(xfer.IntegrityError, match="descriptor 70 "):
+    bad[84] = bad[84].with_sum(device_sum=(1, 2))
+    with pytest.raises(xfer.IntegrityError, match="descriptor 84 "):
         agent.request(src, xfer.DescList(bad)).post().wait()
 
 
@@ -420,7 +567,7 @@ def test_each_device_maps_to_its_tpu_function_and_node_through_libtpus_log(tmp_p
     assert [(m["pci"], m["node"], m["by"]) for m in got.values()] == [(None, 1, "one_node")] * 2
 
 
-def test_a_device_region_is_on_the_node_it_is_registered_on_and_a_cpu_host_has_no_device_pools():
+def test_a_device_region_is_on_the_node_it_is_registered_on_and_a_pools_node_is_read_back():
     agent = xfer.Agent("a")
     agent.add_backend(_hbm())
     d0, d1 = jax.devices()[:2]
@@ -429,9 +576,8 @@ def test_a_device_region_is_on_the_node_it_is_registered_on_and_a_cpu_host_has_n
     (on,) = agent.register_device(x, nodes={d0: 0})
     (unknown,) = agent.register_device(y, nodes={d0: 0})
     assert (on.numa_node(), unknown.numa_node()) == (0, None)
-    assert agent.alloc_device_pools(1 << 20, piece_bytes=1 << 20) == {}
-    # The node of a pool's pages, read back.
-    pool = agent.alloc_pinned(1 << 20, piece_bytes=1 << 20)
+    # The node of the pages of a pool of the backend's memory, read back.
+    pool = agent.alloc_pinned(1 << 20, piece_bytes=1 << 20, device=d0)
     assert xfer.node_of(pool.address, pool.nbytes) is not None
 
 
@@ -460,14 +606,15 @@ def test_batches_posted_at_once_share_waves_across_devices_with_two_puts_each_in
     regions = [agent.register_device(jax.device_put(np.zeros(n, np.uint32), d))[0]
                for d in devices]  # fmt: skip
     want = _words(4 * n, 6)
-    # Pieces of a move each: no two of a batch's moves join into one.
-    pool = agent.alloc_pinned(16 * n, piece_bytes=2 * n)
-    xfer.host_array(pool, np.uint32)[:] = want
+    # A pool per device, in pieces of a move each: no two of a batch's moves join into one.
+    pools = [agent.alloc_pinned(4 * n, piece_bytes=2 * n, device=d) for d in devices]
+    for k, pool in enumerate(pools):
+        xfer.host_array(pool, np.uint32)[:] = want[k * n : (k + 1) * n]
     # A request per device, of two moves each, posted while the backend's thread is held.
     gate = threading.Event()
     hbm.call(gate.wait)
-    ups = [agent.request(pool.descs(4 * n * k, 4 * n, chunk_bytes=2 * n),
-                         regions[k].descs(chunk_bytes=2 * n)) for k in range(4)]  # fmt: skip
+    ups = [agent.request(pools[k].descs(chunk_bytes=2 * n), regions[k].descs(chunk_bytes=2 * n))
+           for k in range(4)]  # fmt: skip
     posted = [r.post() for r in ups]
     deadline = time.monotonic() + 60
     while hbm._jobs.qsize() < 4:
@@ -486,12 +633,12 @@ def test_batches_posted_at_once_share_waves_across_devices_with_two_puts_each_in
     assert sorted(d for _, d in second) == sorted(d.id for d in devices) and flying2 == 2
     assert [t["moves"] for t in hbm.timings] == [2] * 4
     # Back out of the devices, the four requests' batches in flight at once again.
-    down = agent.alloc_pinned(16 * n, piece_bytes=4 * n)
+    downs = [agent.alloc_pinned(4 * n, piece_bytes=4 * n, device=d) for d in devices]
     hbm.waves.clear()
     gate.clear()
     hbm.call(gate.wait)
-    backs = [agent.request(regions[k].descs(chunk_bytes=2 * n),
-                           down.descs(4 * n * k, 4 * n, chunk_bytes=2 * n)) for k in range(4)]  # fmt: skip
+    backs = [agent.request(regions[k].descs(chunk_bytes=2 * n), downs[k].descs(chunk_bytes=2 * n))
+             for k in range(4)]  # fmt: skip
     posted = [r.post() for r in backs]
     while hbm._jobs.qsize() < 4:
         assert time.monotonic() < deadline, hbm._jobs.qsize()
@@ -499,7 +646,8 @@ def test_batches_posted_at_once_share_waves_across_devices_with_two_puts_each_in
     gate.set()
     for p in posted:
         p.wait(timeout_s=60)
-    np.testing.assert_array_equal(xfer.host_array(down, np.uint32), want)
+    got = np.concatenate([xfer.host_array(d, np.uint32) for d in downs])
+    np.testing.assert_array_equal(got, want)
     assert len({b for b, _ in hbm.waves[0][0]}) == 4
 
 
@@ -514,7 +662,7 @@ def test_a_batchs_adjacent_moves_into_a_device_are_put_and_written_as_one(
     agent.add_backend(hbm)
     (region,) = agent.register_device(jax.device_put(np.zeros(8 * n, np.uint32), jax.devices()[0]))
     want = _words(8 * n, 7)
-    pool = agent.alloc_pinned(32 * n, piece_bytes=16 * n)
+    pool = agent.alloc_pinned(32 * n, piece_bytes=16 * n, device=jax.devices()[0])
     xfer.host_array(pool, np.uint32)[:] = want
     agent.request(pool.descs(chunk_bytes=4 * n), _summed(region, want, 8)).post().wait(timeout_s=60)
     np.testing.assert_array_equal(np.asarray(region.owner.array), want)

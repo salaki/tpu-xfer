@@ -7,9 +7,11 @@ and the device checksum `tpu_xfer.checksum.v1`.
 - `HbmBackend`, the `hbm` backend: a thread that issues puts in order. A caller in the process
   hands it copies (`to_host`, at most `puts_in_flight` in flight) and calls (`call`); an agent,
   the moves of its requests between pinned host memory and device memory (`Agent.add_backend`),
-  each device's moves `h2d_in_flight` puts in flight across the batches posted.
-- `PoolMapping`: a pool of pinned host memory registered for a device's DMA, piece by piece.
-- `import_pinned`: a slot of a mapped pool as a pinned_host array, without a copy.
+  each device's moves `h2d_in_flight` puts in flight across the batches posted. It allocates
+  the agent's pools and rings for each device as `pinned_host` arrays of that device's
+  (`HbmBackend.alloc_pinned`).
+- `import_pinned`: a slot of host memory the devices' DMA reaches as a pinned_host array, without
+  a copy.
 - `put_waves`: puts issued in waves of one per device, a few waves in flight.
 - `device_numa`: each device's TPU PCI function and NUMA node, as far as the host tells them.
 - `checksum` and its kin: the device checksum of an array's bits, and its numpy twin.
@@ -28,7 +30,6 @@ import contextlib
 import ctypes
 import functools
 import importlib.metadata
-import json
 import math
 import os
 import queue
@@ -36,7 +37,6 @@ import re
 import sys
 import threading
 import time
-import traceback
 from pathlib import Path
 
 import jax
@@ -49,14 +49,15 @@ from jax.interpreters import mlir
 from jax.pallas import tpu as pltpu
 from jax.sharding import AbstractDevice, NamedSharding, PartitionSpec, SingleDeviceSharding
 
-# The one jax, jaxlib and libtpu the package runs with. It maps pools with the client's `dma_map`
-# (typed in jaxlib's stubs, described in no jax document), imports pinned host memory as
-# kDLTPUHost (described in jax's changelog, not its API docs) and names libtpu's undocumented
-# pinned_host allocation mode (`CLIENT_OPTIONS`): none of these is an API a release promises to
-# keep.
+# The one jax, jaxlib and libtpu the package runs with. It imports slots of the pinned_host
+# arrays jax allocates as kDLTPUHost (described in jax's changelog, not its API docs) and names
+# libtpu's undocumented pinned_host allocation mode (`CLIENT_OPTIONS`): neither is an API a
+# release promises to keep.
 PINS = {"jax": "0.12.1", "jaxlib": "0.12.1", "libtpu": "0.0.53.1"}
 # DLPack's device type of TPU pinned host memory, `kDLTPUHost` in DLPack's own `dlpack.h`.
 KDL_TPU_HOST = 20
+# The bytes of a page: the alignment of the pinned memory the backend allocates.
+_PAGE_BYTES = 4096
 
 
 def check_versions() -> None:
@@ -123,9 +124,11 @@ class _TpuHost:
 
 
 def import_pinned(slot: np.ndarray, device) -> jax.Array:
-    """`slot` (1-D uint32, within a registered pool) as a pinned_host array of `device`, without a
-    copy: it keeps `slot` alive until it is deleted. jaxlib imports in the default 1-D layout,
-    `T(1024)` for uint32, which is row-major for whole 4 KiB pages."""
+    """`slot` (1-D uint32, within one buffer of host memory that `device`'s DMA reaches, such as
+    a pinned_host array of `device`'s: on v5p, libtpu refuses a slot of another device's) as a
+    pinned_host array of `device`, without a copy: it keeps `slot` alive until it is deleted.
+    jaxlib imports in the default 1-D layout, `T(1024)` for uint32, which is row-major for whole
+    4 KiB pages."""
     return jax.dlpack.from_dlpack(_TpuHost(slot, device), device=device, copy=False)
 
 
@@ -217,124 +220,6 @@ def device_numa(devices: list, sys_root: str = "/sys", log_dir: str | None = Non
         out[d] = {"chip": chip, "vfio_group": group, "pci": pci, "node": node,
                   "by": by if node is not None else "unknown"}  # fmt: skip
     return out
-
-
-class PoolMapping:
-    """Registers a pool of pinned host memory for DMA, piece by piece in address order, one call
-    per piece: on a thread of its own from its creation, so that the first piece is ready while
-    the first reads are still in flight; or, made with `start=False`, a piece per `step` on the
-    caller's thread until `start` (or `join`) registers the rest on the thread. jaxlib imports a
-    slot only from within one registered buffer, and a pool's slot never crosses a piece, so a
-    piece is registered whole. A registration that fails aborts the process there, on whichever
-    thread made it: no move of the pool can run without it, and a pool registered on its own
-    thread is otherwise waited for only by the first of them, much later. `wait(slot)` returns
-    once the slot's piece is registered; `unmap()` waits for the thread and unregisters every
-    piece. `pool` is `(address, bytes, piece bytes)`."""
-
-    def __init__(self, client, pool: tuple[int, int, int], start: bool = True):
-        self.client, (self.addr, self.nbytes, self.piece) = client, pool
-        self.ready = [threading.Event() for _ in range(self.nbytes // self.piece)]
-        self.mapped, self.wait_s = [], 0.0
-        self.t0, self.piece_done_s = time.perf_counter(), []
-        # The pieces `step` registered, and the seconds every registration call took.
-        self.stepped, self.busy_s = 0, 0.0
-        # Held by each registration call, so that `step` and the thread register in order.
-        self._lock = threading.Lock()
-        self.thread: threading.Thread | None = None
-        if start:
-            self.start()
-
-    def start(self) -> None:
-        """Registers the pieces not yet registered, on a thread of its own from now."""
-        assert self.thread is None, "the registration's thread is already started"
-        self.thread = threading.Thread(target=self._map, daemon=True)
-        self.thread.start()
-
-    def _next(self) -> bool:
-        """Registers the next piece; returns False, registering none, once every piece is
-        registered."""
-        with self._lock:
-            k = len(self.mapped)
-            if k == len(self.ready):
-                return False
-            at = self.addr + k * self.piece
-            t = time.perf_counter()
-            try:
-                self.client.dma_map(at, self.piece)
-            except Exception:  # noqa: BLE001 - any failure of the map ends the process
-                traceback.print_exc()
-                print(f"tpu_xfer: fatal: dma_map of piece {k} of {len(self.ready)} of a pool "
-                      f"({self.piece} bytes at {at}) failed", file=sys.stderr, flush=True)  # fmt: skip
-                os.abort()
-            finally:
-                self.busy_s += time.perf_counter() - t
-            self.mapped.append(at)
-            self.piece_done_s.append(time.perf_counter() - self.t0)
-            self.ready[k].set()
-            return True
-
-    def _map(self):
-        while self._next():
-            pass
-        done = {"bytes": self.nbytes, "pieces": len(self.ready), "mapped": len(self.mapped),
-                "stepped": self.stepped, "s": round(time.perf_counter() - self.t0, 3),
-                "busy_s": round(self.busy_s, 3)}  # fmt: skip
-        print(f"tpu_xfer: registered a pool for DMA: {json.dumps(done)}", file=sys.stderr,
-              flush=True)  # fmt: skip
-
-    def step(self) -> bool:
-        """Registers the next piece on the calling thread, unless the thread registers them;
-        returns whether it registered one."""
-        if self.thread is not None or not self._next():
-            return False
-        self.stepped += 1
-        return True
-
-    def wait(self, slot: np.ndarray, timeout: float | None = None) -> bool:
-        """Waits until `slot`'s piece is registered, for at most `timeout` seconds if given, after
-        asserting that `slot` lies in one piece; returns whether the piece is registered."""
-        t = time.perf_counter()
-        k = (slot.ctypes.data - self.addr) // self.piece
-        assert 0 <= k < len(self.ready), (slot.ctypes.data, self.addr, self.nbytes)
-        end = self.addr + (k + 1) * self.piece
-        assert slot.ctypes.data + slot.nbytes <= end, ("a slot crosses a piece", slot.nbytes, k)
-        assert self.thread is not None or self.ready[k].is_set(), "a wait for a piece no one maps"
-        ready = self.ready[k].wait(timeout)
-        self.wait_s += time.perf_counter() - t
-        return ready
-
-    def join(self, timeout: float | None = None) -> bool:
-        """Waits until every piece is registered, for at most `timeout` seconds if given, starting
-        the thread that registers the rest if it has not started; returns whether every piece is."""
-        if self.thread is None:
-            self.start()
-        self.thread.join(timeout)
-        return not self.thread.is_alive()
-
-    def unmap(self) -> None:
-        """Unregisters every registered range, going on past one that fails; then raises naming
-        the addresses of the ranges that failed, which `mapped` still lists."""
-        if self.thread is not None:
-            self.thread.join()
-        failed, ranges = [], len(self.mapped)
-        for at in self.mapped:
-            try:
-                self.client.dma_unmap(at)
-            except Exception as e:  # noqa: BLE001 - raised once every range has been tried
-                failed.append((at, e))
-        self.mapped = [at for at, _ in failed]
-        if failed:
-            raise RuntimeError(
-                f"dma_unmap failed at {self.mapped} of {ranges} registered ranges: {failed[0][1]}"
-            ) from failed[0][1]
-
-    def timing(self) -> dict:
-        done = self.piece_done_s
-        return {
-            "map_s": done[-1] if done else 0.0,
-            "map_first_piece_s": done[0] if done else 0.0,
-            "map_wait_s": self.wait_s,
-        }
 
 
 # The most words of a region its programs index by int32 word offsets: 8 GiB. A larger region's
@@ -461,10 +346,12 @@ class HbmBackend:
       span is imported whole, so no move writes part of a slot.
     A batch cancelled issues no more of its moves, and ends as cancelled once those in flight
     have landed; a batch whose move fails, likewise, as failed.
-    `timings` holds the last batches' timings, and `counters` the thread's own (`_end`). With
-    `client`, the client of the devices, the agent's pools are registered for the devices' DMA as
-    the agent registers them (`PoolMapping`), and a move from or into a slot waits for its piece;
-    without, they need none (CPU). The program that writes a move's words into a part of a device
+    `timings` holds the last batches' timings, and `counters` the thread's own (`_end`). The
+    backend allocates the agent's pools and rings for each device (`alloc_pinned`), and moves the
+    pinned memory it allocated for a device to and from that device alone, as a TPU imports a
+    slot only on the device its memory was allocated for: the agent moves other pinned memory,
+    and memory allocated for another device, through a ring the backend allocated for the
+    device. The program that writes a move's words into a part of a device
     region is compiled as the region and pinned regions register, on threads of its own: for moves
     of each pinned region's piece and of a ring's chunk (`tpu_xfer.CHUNK_BYTES`) into each device
     region; a move of other sizes, or of moves joined, compiles it on the backend's thread, as a
@@ -483,17 +370,14 @@ class HbmBackend:
         thread_name: str = "tpu-xfer-hbm-puts",
         puts_in_flight: int = PUTS_IN_FLIGHT,
         h2d_in_flight: int = H2D_PUTS_IN_FLIGHT,
-        client=None,
         import_pinned=import_pinned,
     ):
         self.puts_in_flight = puts_in_flight
         self.h2d_in_flight = h2d_in_flight
-        self.client = client
         self._import_pinned = import_pinned
         self.cpus = tpu_xfer.worker_free_cpus()
         self._jobs: queue.Queue = queue.Queue(maxsize=64)
-        # The agent's pools registered for DMA, by region id; `_lock` also guards `counters`.
-        self._mappings: dict[int, PoolMapping] = {}
+        # Guards `counters`, and the regions and programs below.
         self._lock = threading.Lock()
         self.timings: collections.deque = collections.deque(maxlen=1024)
         self.counters = dict.fromkeys(("waves", "make_s", "issue_s", "land_s", "finish_s",
@@ -510,12 +394,14 @@ class HbmBackend:
         self._summing: collections.deque = collections.deque()
         # The write program per (region words, the words of each part of a move, device),
         # compiled or compiling; the move words it is compiled for at registration; each device
-        # region's words and device, and each pinned region's piece bytes, by region id. Guarded
+        # region's words and device, and each pinned region's piece bytes and the id of the device
+        # it was allocated for (None: memory the backend did not allocate), by region id. Guarded
         # by `_lock`.
         self._writers: dict[tuple, concurrent.futures.Future] = {}
         self._move_words = {tpu_xfer.CHUNK_BYTES // 4}
         self._device_regions: dict[int, tuple] = {}
         self._pieces: dict[int, int] = {}
+        self._pinned_devices: dict[int, int | None] = {}
         self._compiles = concurrent.futures.ThreadPoolExecutor(
             thread_name_prefix=f"{thread_name}-compile"
         )
@@ -541,8 +427,8 @@ class HbmBackend:
         """`stop`, waiting at most `timeout_s` for the thread; whether it ended. The agent's
         backend protocol (`tpu_xfer.Agent.add_backend`) calls it at the interpreter's exit,
         once the backend's batches have ended, so that no thread of the backend's is in jax's
-        calls when the interpreter finalizes, and leaves the backend's pools mapped if it did
-        not end."""
+        calls when the interpreter finalizes, and leaves the backend's regions registered if it
+        did not end."""
         self._jobs.put(("stop", None))
         self.thread.join(timeout_s)
         if self.thread.is_alive():
@@ -608,6 +494,22 @@ class HbmBackend:
 
     # The agent's backend protocol (`tpu_xfer.Agent.add_backend`).
 
+    def alloc_pinned(self, nbytes: int, node: int | None, device: int) -> tuple:
+        """`nbytes` of pinned host memory that the DMA of the local device of id `device` reaches,
+        for the agent's pools and rings: the address of the first whole page of a 1-D uint32
+        `pinned_host` array of that device's, one page longer, and the array, which keeps the
+        memory at that address until it is deleted. On a TPU, only that device imports a slot of
+        the array. The array has landed before this returns, so that none of the put's writes
+        follows the caller's. Its pages are wherever jax's allocator faults them in (on v5p, on
+        either node whatever the node of the thread that puts the array, mostly in base pages), so
+        the agent places them on `node` itself."""
+        (on,) = [d for d in jax.local_devices() if d.id == device]
+        pinned = SingleDeviceSharding(on, memory_kind="pinned_host")
+        words = (nbytes + _PAGE_BYTES) // 4
+        array = jax.device_put(np.empty(words, np.uint32), pinned).block_until_ready()
+        base = array.unsafe_buffer_pointer()
+        return -(-base // _PAGE_BYTES) * _PAGE_BYTES, array
+
     def register(self, info: dict) -> None:
         if info["kind"] == "device":
             array = info["owner"].array
@@ -618,12 +520,9 @@ class HbmBackend:
         if info["kind"] == "pinned":
             with self._lock:
                 self._pieces[info["id"]] = info["piece"]
+                self._pinned_devices[info["id"]] = info["device"]
                 self._move_words.add(info["piece"] // 4)
                 self._prepare(self._device_regions.values(), [info["piece"] // 4])
-        if self.client is not None and info["pool"]:
-            mapping = PoolMapping(self.client, (info["address"], info["nbytes"], info["piece"]))
-            with self._lock:
-                self._mappings[info["id"]] = mapping
 
     def deregister(self, info: dict) -> None:
         if info["kind"] == "device":
@@ -632,10 +531,7 @@ class HbmBackend:
         if info["kind"] == "pinned":
             with self._lock:
                 del self._pieces[info["id"]]
-        if self.client is not None and info["pool"]:
-            with self._lock:
-                mapping = self._mappings.pop(info["id"])
-            mapping.unmap()
+                del self._pinned_devices[info["id"]]
 
     def post(self, batch, completion) -> None:
         self._jobs.put(("batch", (batch, completion, time.perf_counter())))
@@ -643,15 +539,6 @@ class HbmBackend:
     def cancel(self, batch_id: int) -> None:
         # After the batch's post, which the agent's calls reach the backend in order with.
         self._jobs.put(("cancel", batch_id))
-
-    def _slot(self, span) -> np.ndarray:
-        """A pinned span's words, once its piece is registered if it is in one of the pools."""
-        slot = tpu_xfer.host_array(span, np.uint32)
-        with self._lock:
-            mapping = self._mappings.get(span.region)
-        if mapping is not None:
-            mapping.wait(slot)
-        return slot
 
     @staticmethod
     def _device(src, dst):
@@ -914,7 +801,7 @@ class HbmBackend:
         `_into_slot` copies the words into."""
         if dst.kind == "device":
             (device,) = dst.owner.array.devices()
-            pinned = self._import_pinned(self._slot(src), device)
+            pinned = self._import_slot(src, device)
             return pinned, SingleDeviceSharding(device, memory_kind="device")
         array = src.owner.array
         (device,) = array.devices()
@@ -925,7 +812,16 @@ class HbmBackend:
             dtype, x64 = _offsets(array.shape[0])
             with x64:
                 words = _read_words(array, dtype(at), n)
-        return words, self._import_pinned(self._slot(dst), device)
+        return words, self._import_slot(dst, device)
+
+    def _import_slot(self, span, device) -> jax.Array:
+        """`span`, of a pinned region, imported on `device` by the backend's `import_pinned`. On a
+        TPU a device imports only the pinned memory allocated for it, which the agent moves
+        to and from no other device: a slot of other memory is a broken invariant."""
+        with self._lock:
+            allocated_for = self._pinned_devices[span.region]
+        assert allocated_for == device.id, (span.region, allocated_for, device)
+        return self._import_pinned(tpu_xfer.host_array(span, np.uint32), device)
 
     @staticmethod
     def _start(items: list, made: list) -> list:

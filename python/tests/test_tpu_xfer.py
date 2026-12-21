@@ -1,7 +1,8 @@
 """tpu_xfer from Python: an agent's regions (pageable buffers, pinned pools, files, objects of a
 local directory), descriptor lists, requests within the process and from a peer process over
-tcp, grants, notifications, errors, and a backend written in Python, which the agent tells of
-each region and hands batches to on its own thread."""
+tcp, grants, notifications, errors, a backend written in Python, which the agent tells of
+each region and hands batches to on its own thread, and a device region's array read while
+another thread replaces it."""
 
 import json
 import os
@@ -823,3 +824,26 @@ def test_a_read_of_copies_fails_a_source_its_caller_fails_and_reads_the_rest_fro
     plain.wait(timeout_s=30)
     with pytest.raises(xfer.Invalid, match="a source is failed in a read of copies"):
         plain.fail_source(0, "not a read of copies")
+
+
+def test_a_device_buffers_array_is_read_while_its_replacement_lets_the_replaced_one_go():
+    """One thread reads a DeviceBuffer's array while another replaces it and the release of the
+    object it replaces runs Python code, which lets the GIL go: the read gets the new array."""
+    releasing, read = threading.Event(), []
+
+    class Replaced:
+        def __del__(self):
+            releasing.set()
+            time.sleep(0.5)
+
+    buf = xfer.DeviceBuffer(Replaced())
+
+    def reader():
+        releasing.wait(10)
+        read.append(buf.array)
+
+    t = threading.Thread(target=reader)
+    t.start()
+    buf.array = "new"
+    t.join(10)
+    assert read == ["new"]

@@ -224,18 +224,34 @@ fn owner_of(py: Python<'_>, span: &Span) -> Option<Py<PyAny>> {
 }
 
 /// A device's memory: one single-device array (`array`), which a backend that lands bytes in the
-/// region replaces with the array they landed in.
-#[pyclass(module = "tpu_xfer._native", name = "DeviceBuffer")]
+/// region replaces with the array they landed in. Threads of a backend read and replace the array
+/// at once, so it is held under a lock, which no call holds while Python code runs: the array a
+/// replacement lets go is released once the lock is, as its release can run Python code (a
+/// finalizer of the array's), and so let another thread take the GIL.
+#[pyclass(module = "tpu_xfer._native", name = "DeviceBuffer", frozen)]
 struct DeviceBuffer {
-    #[pyo3(get, set)]
-    array: Py<PyAny>,
+    array: Mutex<Py<PyAny>>,
 }
 
 #[pymethods]
 impl DeviceBuffer {
     #[new]
     fn new(array: Py<PyAny>) -> Self {
-        Self { array }
+        Self {
+            array: Mutex::new(array),
+        }
+    }
+
+    #[getter]
+    fn array(&self, py: Python<'_>) -> Py<PyAny> {
+        self.array.lock().unwrap().clone_ref(py)
+    }
+
+    #[setter]
+    fn set_array(&self, array: Py<PyAny>) {
+        let old = std::mem::replace(&mut *self.array.lock().unwrap(), array);
+        // Let go once the statement above has released the lock.
+        drop(old);
     }
 }
 
@@ -269,10 +285,14 @@ impl PyAgent {
     /// default, as many as the host's data NICs and CPUs take: `network()["runtime_workers"]`).
     /// The first agent, or other call that needs the runtime, starts it, and it keeps its
     /// workers from then: an agent of other `runtime_workers` than the runtime's is refused.
+    /// `ring_slots_per_device` is the slots of the agent's own rings per device a ring serves
+    /// beside their lookahead (`AgentConfig::ring_slots_per_device`): at least the moves an
+    /// HBM backend keeps in flight per device.
     #[new]
     #[pyo3(signature = (name, listen = None, max_posted = 1024, threads_per_node = THREADS_PER_NODE,
                         tcp_streams = None, memcpy_part_bytes = crate::memcpy::PART_BYTES,
-                        chunk_crc = true, nics = None, runtime_workers = None))]
+                        chunk_crc = true, nics = None, runtime_workers = None,
+                        ring_slots_per_device = crate::agent::RING_SLOTS_PER_DEVICE))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: &str,
@@ -284,6 +304,7 @@ impl PyAgent {
         chunk_crc: bool,
         nics: Option<Vec<(String, String)>>,
         runtime_workers: Option<usize>,
+        ring_slots_per_device: u64,
     ) -> PyResult<Self> {
         if runtime_workers == Some(0) {
             return Err(exc::Invalid::new_err("a runtime of 0 workers"));
@@ -307,6 +328,7 @@ impl PyAgent {
             memcpy_part_bytes,
             chunk_crc,
             nics,
+            ring_slots_per_device,
         };
         Agent::new(name, cfg).map(Self).map_err(py_err)
     }
@@ -356,35 +378,27 @@ impl PyAgent {
 
     /// `nbytes` of pinned host memory in pieces of `piece_bytes`, bound to NUMA node `numa` and
     /// faulted in there. By default, the node of the TPU functions: none on a host without them,
-    /// and Invalid, naming their nodes, where they are on more than one (`alloc_device_pools`).
-    #[pyo3(signature = (nbytes, piece_bytes = 512 << 20, numa = None))]
+    /// and Invalid, naming their nodes, where they are on more than one. Once an HBM backend that
+    /// allocates pinned memory is added (`tpu_xfer_jax.HbmBackend`), the memory of a `device`
+    /// given (a jax device of this process) is the backend's for that device, placed on the node
+    /// and in huge pages as the agent's own is, as far as the kernel moves and collapses the pages
+    /// the backend faulted in: the region's `owner` is what keeps it, and its node is read back
+    /// from its pages. It moves to and from `device` in one hop, and to and from other
+    /// devices through a ring. Without a `device`, the memory is the agent's own, which moves to
+    /// and from devices through a ring.
+    #[pyo3(signature = (nbytes, piece_bytes = 512 << 20, numa = None, device = None))]
     fn alloc_pinned(
         &self,
         py: Python<'_>,
         nbytes: u64,
         piece_bytes: u64,
         numa: Option<u32>,
+        device: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyRegion> {
+        let device = device.map(device_id).transpose()?;
         let agent = self.0.clone();
-        let region = py.detach(|| agent.alloc_pinned(nbytes, piece_bytes, numa));
+        let region = py.detach(|| agent.alloc_pinned(nbytes, piece_bytes, numa, device));
         region.map(PyRegion).map_err(py_err)
-    }
-
-    /// A pool of pinned host memory per NUMA node of the TPU functions, `bytes_per_device` for
-    /// each function on the node, in pieces of `piece_bytes`, each bound to its node and faulted
-    /// in there: a dict of the pools by node, None the node of functions that report none. Empty
-    /// on a host without TPU functions.
-    #[pyo3(signature = (bytes_per_device, piece_bytes = 512 << 20))]
-    fn alloc_device_pools(
-        &self,
-        py: Python<'_>,
-        bytes_per_device: u64,
-        piece_bytes: u64,
-    ) -> PyResult<HashMap<Option<u32>, PyRegion>> {
-        let agent = self.0.clone();
-        let pools = py.detach(|| agent.alloc_device_pools(bytes_per_device, piece_bytes));
-        let pools = pools.map_err(py_err)?;
-        Ok(pools.into_iter().map(|(n, r)| (n, PyRegion(r))).collect())
     }
 
     /// Registers the bytes of `buffer`, a C-contiguous buffer of pageable host memory, kept
@@ -409,9 +423,11 @@ impl PyAgent {
         r.map(PyRegion).map_err(py_err)
     }
 
-    /// Registers `nbytes` of host memory at `address` that `owner` keeps, such as a PJRT
-    /// `pinned_host` array's `unsafe_buffer_pointer()`: pinned memory in pieces of `piece_bytes`
-    /// (default: one) if `pinned`. The caller keeps the memory unwritten while a request reads it.
+    /// Registers `nbytes` of host memory at `address` that `owner` keeps, such as another
+    /// library's pinned buffer: pinned memory in pieces of `piece_bytes` (default: one) if
+    /// `pinned`. An HBM backend that allocates pinned memory moves no pinned memory registered
+    /// here at once: a request moves it to and from device memory through a ring of the
+    /// backend's memory. The caller keeps the memory unwritten while a request reads it.
     #[pyo3(signature = (address, nbytes, owner, pinned = false, piece_bytes = None))]
     fn register_host_ptr(
         &self,
@@ -470,8 +486,9 @@ impl PyAgent {
     }
 
     /// Registers each addressable shard of `array`, a 1-D uint32 jax array of whole 4 KiB pages a
-    /// shard, as a region of device memory, in the order of its `addressable_shards`; each
-    /// region's owner is a `DeviceBuffer` of the shard's single-device array. `nodes` maps a
+    /// shard, as a region of device memory of the shard's device, in the order of its
+    /// `addressable_shards`; each region's owner is a `DeviceBuffer` of the shard's single-device
+    /// array. `nodes` maps a
     /// shard's device to its NUMA node (`tpu_xfer_jax.device_numa`); a device it maps to None,
     /// or that it lacks, is on the node of the TPU functions if they are all on one, else on none
     /// known. With `backend`, the regions are moved by that backend alone, which takes arrays of
@@ -499,17 +516,20 @@ impl PyAgent {
             let shape: Vec<u64> = array.getattr("shape")?.extract()?;
             let itemsize: u64 = array.getattr("dtype")?.getattr("itemsize")?.extract()?;
             let size: u64 = shape.iter().product();
+            let id = device_id(&device)?;
             let node = node_in(nodes, device)?;
             let owner = owner(array.clone())?;
             let region = self
                 .0
-                .register_device_for(backend, size * itemsize, node, owner);
+                .register_device_for(backend, size * itemsize, id, node, owner);
             return Ok(vec![PyRegion(region)]);
         }
         let mut out = Vec::new();
         for shard in array.getattr("addressable_shards")?.try_iter()? {
             let shard = shard?;
-            let node = node_in(nodes, shard.getattr("device")?)?;
+            let device = shard.getattr("device")?;
+            let id = device_id(&device)?;
+            let node = node_in(nodes, device)?;
             let data = shard.getattr("data")?;
             let dtype: String = data.getattr("dtype")?.str()?.extract()?;
             let ndim: usize = data.getattr("ndim")?.extract()?;
@@ -517,7 +537,7 @@ impl PyAgent {
             if let Some(backend) = backend {
                 let region = self
                     .0
-                    .register_device_for(backend, nbytes, node, owner(data)?);
+                    .register_device_for(backend, nbytes, id, node, owner(data)?);
                 out.push(PyRegion(region));
                 continue;
             }
@@ -527,7 +547,8 @@ impl PyAgent {
                      {dtype} shard of {nbytes} bytes"
                 )));
             }
-            out.push(PyRegion(self.0.register_device(nbytes, node, owner(data)?)));
+            let region = self.0.register_device(nbytes, id, node, owner(data)?);
+            out.push(PyRegion(region));
         }
         Ok(out)
     }
@@ -535,13 +556,13 @@ impl PyAgent {
     /// Adds `backend`, a Python object that moves its `pairs` (`[(kind, kind)]`, kinds named as
     /// `Region.kind`) between memories of this process: the agent calls its `register(info)` and
     /// `deregister(info)` (`info`: a dict of the region's `id`, `kind`, `address`, `nbytes`,
-    /// `piece`, `pool`, whether it is one of the agent's pools, and `owner`, at a register the
+    /// `piece`, `device` and `owner`: `device` the `id` of the jax device of device memory, or of
+    /// the device a backend allocated pinned memory for, else None; at a register `owner` the
     /// Python object that keeps the region's memory (`Span.owner`) if one does, else None), and
-    /// on a thread of the backend's own, its `post(batch, completion)` and
-    /// `cancel(batch_id)`. At the interpreter's exit, once its batches have ended, the agent
-    /// calls its `close()`, if it has one, before it deregisters its regions: a backend ends its
-    /// own threads there, and returns False if one is still running, which leaves its regions
-    /// registered.
+    /// on a thread of the backend's own, its `post(batch, completion)` and `cancel(batch_id)`. At
+    /// the interpreter's exit, once its batches have ended, the agent calls its `close()`, if it
+    /// has one, before it deregisters its regions: a backend ends its own threads there, and
+    /// returns False if one is still running, which leaves its regions registered.
     ///
     /// A backend that lends memory to peers' backends of its name has an `address`, where they
     /// read what it lends, and `lend(uuid, span, timeout_s)` and `unlend(uuid)`, called as a
@@ -549,6 +570,15 @@ impl PyAgent {
     /// caller's thread. A backend that reads peers' lends has `reads`, pairs of kinds as `pairs`
     /// has, each from the peer's memory into this process's: the source of each such move is a
     /// `RemoteSpan`.
+    ///
+    /// A backend that allocates pinned memory has `alloc_pinned(nbytes, node, device)`, which
+    /// returns the address of `nbytes` of pinned host memory that the DMA of the jax device of id
+    /// `device` reaches, a multiple of 4 KiB, for NUMA node `node` (None: any), which the agent
+    /// places its pages on once it returns, and the object that keeps the memory, the region's
+    /// owner. Once it moves
+    /// pinned memory into device memory, the agent allocates a device's pools and rings through
+    /// it, on the caller's thread, and a request moves other pinned memory, or memory allocated
+    /// for another device, to and from a device through a ring the backend allocated for it.
     fn add_backend(&self, backend: &Bound<'_, PyAny>) -> PyResult<()> {
         let name: String = backend.getattr("name")?.extract()?;
         let kinds = |attr: &str| -> PyResult<Vec<(MemKind, MemKind)>> {
@@ -568,8 +598,9 @@ impl PyAgent {
         } else {
             None
         };
+        let allocates = backend.hasattr("alloc_pinned")?;
         let obj = backend.clone().unbind();
-        let b = Arc::new(PyBackend::start(name, pairs, address, obj)?);
+        let b = Arc::new(PyBackend::start(name, pairs, address, allocates, obj)?);
         let mut all = BACKENDS.lock().unwrap();
         all.retain(|b| b.strong_count() > 0);
         all.push(Arc::downgrade(&b));
@@ -785,6 +816,11 @@ fn node_in(nodes: Option<&Bound<'_, PyAny>>, device: Bound<'_, PyAny>) -> PyResu
         Some(m) => m.call_method1("get", (device,))?.extract(),
         None => Ok(None),
     }
+}
+
+/// A jax device's `id`, the agent's id of the device (`RegionInfo::device`).
+fn device_id(device: &Bound<'_, PyAny>) -> PyResult<u32> {
+    device.getattr("id")?.extract()
 }
 
 fn sized(size: &Bound<'_, PyAny>) -> PyResult<(u64, Option<Sum>)> {
@@ -1559,6 +1595,10 @@ impl PyBatch {
     }
 }
 
+/// A source descriptor whose bytes landed with another device checksum than their source's, as a
+/// Python backend reports it: `(desc, expected, got)`, each checksum two lanes.
+type Corruption = (usize, (u32, u32), (u32, u32));
+
 /// How a Python backend tells the agent of its batch's moves as they land, and of its end.
 #[pyclass(module = "tpu_xfer._native", name = "Completion", frozen)]
 struct PyCompletion {
@@ -1604,16 +1644,29 @@ impl PyCompletion {
     }
 
     /// Ends the batch, once nothing of it writes any destination any more: as cancelled if
-    /// `cancelled`, as failed with `error` if given. Raises Invalid if it had ended.
-    #[pyo3(signature = (error = None, cancelled = false))]
-    fn done(&self, error: Option<String>, cancelled: bool) -> PyResult<()> {
-        let result = match (cancelled, error) {
-            (true, _) => Err(crate::Error::Cancelled),
-            (false, Some(msg)) => Err(crate::Error::Backend {
+    /// `cancelled`, as failed with `error` if given, else as failed with an `IntegrityError` if
+    /// `integrity` is given, `(desc, expected, got)`: the bytes of the request's source
+    /// descriptor `desc` landed with the device checksum `got` where their source's was
+    /// `expected`, each two lanes. Raises Invalid if it had ended.
+    #[pyo3(signature = (error = None, cancelled = false, integrity = None))]
+    fn done(
+        &self,
+        error: Option<String>,
+        cancelled: bool,
+        integrity: Option<Corruption>,
+    ) -> PyResult<()> {
+        let result = match (cancelled, error, integrity) {
+            (true, _, _) => Err(crate::Error::Cancelled),
+            (false, Some(msg), _) => Err(crate::Error::Backend {
                 name: self.backend.clone(),
                 msg,
             }),
-            (false, None) => Ok(()),
+            (false, None, Some((desc, expected, got))) => Err(crate::Error::Integrity {
+                desc,
+                expected: Sum::Device([expected.0, expected.1]),
+                got: Sum::Device([got.0, got.1]),
+            }),
+            (false, None, None) => Ok(()),
         };
         if self.end(result) {
             Ok(())
@@ -1677,6 +1730,8 @@ struct PyBackend {
     pairs: Vec<Pair>,
     /// Where peers' backends of its name read what it lends, if it lends.
     address: Option<String>,
+    /// Whether the object has `alloc_pinned`.
+    allocates: bool,
     obj: PyOwner,
     /// The calls to the thread; `None` once the backend is closed.
     calls: Mutex<Option<mpsc::Sender<Call>>>,
@@ -1691,6 +1746,7 @@ impl PyBackend {
         name: String,
         pairs: Vec<Pair>,
         address: Option<String>,
+        allocates: bool,
         obj: Py<PyAny>,
     ) -> PyResult<Self> {
         let (tx, rx) = mpsc::channel();
@@ -1704,6 +1760,7 @@ impl PyBackend {
             name,
             pairs,
             address,
+            allocates,
             obj: PyOwner(Some(obj)),
             calls: Mutex::new(Some(tx)),
             thread: Mutex::new(Some(thread)),
@@ -1730,8 +1787,8 @@ impl PyBackend {
     /// ends its thread once the calls queued have reached the object, waits until `deadline`
     /// for the batches the object holds to end, calls the object's `close()` if it has one,
     /// and tells the object of every region it holds as gone, unless its `close()` returned
-    /// False: its threads may still touch those regions' memory, so they stay registered
-    /// (mapped) for the process's exit. Called detached from the interpreter.
+    /// False: its threads may still touch those regions' memory, so they stay registered for the
+    /// process's exit. Called detached from the interpreter.
     fn close(&self, deadline: Instant) {
         drop(self.calls.lock().unwrap().take());
         if let Some(thread) = self.thread.lock().unwrap().take() {
@@ -1765,7 +1822,7 @@ impl PyBackend {
         if ended == Some(false) {
             eprintln!(
                 "tpu_xfer: backend {}'s close() left threads running at exit: its regions \
-                 stay registered and its pools mapped, for the process's exit to free",
+                 stay registered, for the process's exit to free",
                 self.name
             );
             return;
@@ -1799,7 +1856,7 @@ fn info_dict<'py>(
     d.set_item("address", r.addr)?;
     d.set_item("nbytes", r.len)?;
     d.set_item("piece", r.piece)?;
-    d.set_item("pool", r.pool)?;
+    d.set_item("device", r.device)?;
     d.set_item("owner", owner)?;
     Ok(d)
 }
@@ -1914,6 +1971,32 @@ impl Backend for PyBackend {
 
     fn address(&self) -> Option<String> {
         self.address.clone()
+    }
+
+    fn allocates(&self) -> bool {
+        self.allocates
+    }
+
+    fn alloc_pinned(
+        &self,
+        bytes: u64,
+        node: Option<u32>,
+        device: u32,
+    ) -> Result<(usize, Box<dyn Any + Send + Sync>), crate::Error> {
+        let obj = self.obj.0.as_ref().expect("held until the backend goes");
+        let got = attached(|py| {
+            let got = obj.call_method1(py, "alloc_pinned", (bytes, node, device))?;
+            got.extract::<(usize, Py<PyAny>)>(py)
+        });
+        let failed = |msg: String| crate::Error::Backend {
+            name: self.name.clone(),
+            msg,
+        };
+        match got {
+            Some(Ok((addr, owner))) => Ok((addr, Box::new(PyOwner(Some(owner))))),
+            Some(Err(e)) => Err(failed(format!("its alloc_pinned raised {e}"))),
+            None => Err(failed("the interpreter is exiting".into())),
+        }
     }
 
     fn lend(

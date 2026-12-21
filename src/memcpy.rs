@@ -345,9 +345,11 @@ mod tests {
             addr,
             len: len as u64,
             piece: None,
+            device: None,
             node: node.map_or_else(OnceLock::new, OnceLock::from),
             backing: Backing::Memory,
             bound: None,
+            allocated_by: None,
             registered: Mutex::default(),
             owner: Box::new(()),
         })

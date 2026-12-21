@@ -119,7 +119,7 @@ def test_an_integrity_error_names_its_descriptor_and_the_sums_expected_and_got()
 def test_a_file_and_an_object_move_into_device_memory_through_a_named_ring(tmp_path):
     agent = _agent("a")
     n = 3 * CHUNK // 4
-    ring = agent.alloc_pinned(CHUNK, piece_bytes=CHUNK)
+    ring = agent.alloc_pinned(CHUNK, piece_bytes=CHUNK, device=jax.devices()[0])
     for i, name in enumerate(["f.bin", "o.bin"]):
         want = _words(n, 1 + i)
         (tmp_path / name).write_bytes(want.tobytes())
@@ -200,7 +200,7 @@ def test_the_write_program_is_compiled_at_registration_for_pieces_and_ring_chunk
     agent.add_backend(hbm)
     n = 16 * CHUNK // 4
     region = _device(agent, n)
-    pool = agent.alloc_pinned(4 * n, piece_bytes=4 * CHUNK)
+    pool = agent.alloc_pinned(4 * n, piece_bytes=4 * CHUNK, device=jax.devices()[0])
     # Moves of a whole piece of the pool.
     want = _words(n, 4)
     xfer.host_array(pool, np.uint32)[:] = want
@@ -256,16 +256,20 @@ def imported(slot, device):
     return jax.device_put(np.array(slot), SingleDeviceSharding(device, memory_kind="pinned_host"))
 
 
-class Client:
-    def dma_map(self, addr, size):
-        print("TPU_XFER_TEST_MAPPED", addr, flush=True)
+class Hbm(xjax.HbmBackend):
+    def alloc_pinned(self, nbytes, node, device):
+        address, owner = super().alloc_pinned(nbytes, node, device)
+        print("TPU_XFER_TEST_ALLOCATED", address, flush=True)
+        return address, owner
 
-    def dma_unmap(self, addr):
-        print("TPU_XFER_TEST_UNMAPPED", addr, flush=True)
+    def deregister(self, info):
+        super().deregister(info)
+        if info["kind"] == "pinned":
+            print("TPU_XFER_TEST_DEREGISTERED", info["address"], flush=True)
 
 
 agent = xfer.Agent("a")
-hbm = xjax.HbmBackend(client=Client(), import_pinned=imported)
+hbm = Hbm(import_pinned=imported)
 agent.add_backend(hbm)
 n = (64 << 20) // 4
 (region,) = agent.register_device(jax.device_put(np.zeros(n, np.uint32), jax.devices()[0]))
@@ -275,19 +279,19 @@ print("TPU_XFER_TEST_POSTED", flush=True)
 """
 
 
-def test_a_process_that_exits_with_a_request_in_its_ring_ends_cleanly_its_pools_unmapped():
+def test_a_process_that_exits_with_a_request_in_its_ring_ends_cleanly_its_ring_let_go():
     env = {**os.environ, "JAX_PLATFORMS": "cpu"}
     got = subprocess.run([sys.executable, "-c", _EXITS], check=False, env=env,
                          capture_output=True, text=True, timeout=300)  # fmt: skip
     assert got.returncode == 0, (got.returncode, got.stderr[-4000:])
     lines = got.stdout.splitlines()
     assert "TPU_XFER_TEST_POSTED" in lines, got.stdout
-    mapped = [x.split()[1] for x in lines if x.startswith("TPU_XFER_TEST_MAPPED")]
-    unmapped = [x.split()[1] for x in lines if x.startswith("TPU_XFER_TEST_UNMAPPED")]
-    # The ring's pool, mapped, and unmapped at exit before the interpreter finalized.
-    assert mapped and sorted(unmapped) == sorted(mapped), got.stdout
+    made = [x.split()[1] for x in lines if x.startswith("TPU_XFER_TEST_ALLOCATED")]
+    gone = [x.split()[1] for x in lines if x.startswith("TPU_XFER_TEST_DEREGISTERED")]
+    # The ring, of the backend's memory, let go at exit before the interpreter finalized.
+    assert made and sorted(gone) == sorted(made), got.stdout
     last = lines.index("TPU_XFER_TEST_LAST_ATEXIT")
-    assert all(i < last for i, x in enumerate(lines) if x.startswith("TPU_XFER_TEST_UNMAPPED"))
+    assert all(i < last for i, x in enumerate(lines) if x.startswith("TPU_XFER_TEST_DEREGISTERED"))
     # The HBM backend's thread ended at the shutdown, not left in jax's calls to finalize.
     assert "TPU_XFER_TEST_HBM_THREAD_ALIVE False" in lines, got.stdout
 

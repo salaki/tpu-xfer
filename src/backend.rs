@@ -20,8 +20,10 @@ use crate::{Error, Sum};
 pub enum MemKind {
     /// Pageable host memory of this process.
     Host,
-    /// Host memory of this process that a device's DMA engines can reach: the only kind an HBM
-    /// hop starts or ends in.
+    /// Host memory of this process in pieces that no span crosses, the only kind an HBM hop
+    /// starts or ends in. A device's DMA engines reach the pinned memory that its backend
+    /// allocated for that device ([`Backend::allocates`]), or any where the backend allocates
+    /// none.
     Pinned,
     /// A file of a local filesystem.
     File,
@@ -67,7 +69,8 @@ pub enum Pair {
 }
 
 /// What a backend is told of a region the agent registers: its id, kind, address (0 for a file,
-/// an object or device memory), length and the pieces of pinned memory.
+/// an object or device memory), length, the pieces of pinned memory, and its device: of device
+/// memory, the device's; of pinned memory a backend allocated, the device it was allocated for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegionInfo {
     pub id: u64,
@@ -75,9 +78,7 @@ pub struct RegionInfo {
     pub addr: usize,
     pub len: u64,
     pub piece: Option<u64>,
-    /// Whether the region is a pool of the agent's own ([`crate::Agent::alloc_pinned`]), which a
-    /// DMA backend maps for its device; foreign pinned memory is mapped by whoever made it.
-    pub pool: bool,
+    pub device: Option<u32>,
 }
 
 /// A registered region's memory, kept alive by every span of it.
@@ -88,6 +89,10 @@ pub(crate) struct RegionMem {
     pub(crate) len: u64,
     /// The pieces no span crosses, of pinned memory.
     pub(crate) piece: Option<u64>,
+    /// The device the memory is of: of device memory, its device; of pinned memory that a
+    /// backend allocated ([`Backend::alloc_pinned`]), the device it was allocated for, whose DMA
+    /// alone reaches it.
+    pub(crate) device: Option<u32>,
     /// The node the memory is on, once known: of host memory, the node it is bound to or read
     /// back on; of device memory, its device's.
     pub(crate) node: OnceLock<u32>,
@@ -95,6 +100,9 @@ pub(crate) struct RegionMem {
     /// The one backend that moves the region, if it is bound to one
     /// ([`crate::Agent::register_device_for`]): no other is told of it or moves it.
     pub(crate) bound: Option<String>,
+    /// The backend that allocated the region's pinned memory ([`Backend::alloc_pinned`]), if one
+    /// did.
+    pub(crate) allocated_by: Option<String>,
     /// The backends told of the region, told again once its memory goes.
     pub(crate) registered: Mutex<Vec<Arc<dyn Backend>>>,
     pub(crate) owner: Box<dyn Any + Send + Sync>,
@@ -137,7 +145,7 @@ impl RegionMem {
             addr: self.addr,
             len: self.len,
             piece: self.piece,
-            pool: self.owner.is::<Arc<crate::pool::Pool>>(),
+            device: self.device,
         }
     }
 
@@ -206,6 +214,11 @@ impl Span {
     /// The id of the span's region.
     pub fn region(&self) -> u64 {
         self.mem.id
+    }
+
+    /// The device of the span's region ([`RegionInfo::device`]).
+    pub fn device(&self) -> Option<u32> {
+        self.mem.device
     }
 
     /// What keeps the span's region's memory: the owner it was registered with, such as the
@@ -396,13 +409,37 @@ pub trait Backend: Send + Sync {
     fn name(&self) -> &str;
     fn pairs(&self) -> &[Pair];
     /// Prepares to move region `r`, of a kind of [`Self::pairs`], whose memory `owner` keeps
-    /// ([`Span::owner`]), as the agent registers it or takes the backend: maps a pool of pinned
-    /// memory for a device's DMA, for one. Returns at once; a move of the region waits for what
-    /// it needs.
+    /// ([`Span::owner`]), as the agent registers it or takes the backend. Returns at once; a move
+    /// of the region waits for what it needs.
     fn register(&self, _r: &RegionInfo, _owner: &(dyn Any + Send + Sync)) {}
     /// Lets region `r` go, once nothing moves it any more and before its memory goes: returns
     /// once the backend holds nothing of it.
     fn deregister(&self, _r: &RegionInfo) {}
+    /// Whether the backend allocates pinned memory for each of its devices
+    /// ([`Self::alloc_pinned`]), which only the DMA engines of the device it was allocated for
+    /// reach. The agent then allocates a device's pools and rings through the backend that moves
+    /// pinned memory into device memory, and a request moves other pinned memory, or memory
+    /// allocated for another device, to and from a device through a ring that the backend
+    /// allocated for that device.
+    fn allocates(&self) -> bool {
+        false
+    }
+    /// `bytes` of pinned host memory that the DMA engines of device `device`
+    /// ([`RegionInfo::device`]) reach, for NUMA node `node`, which the agent places its pages on
+    /// once it is allocated: the address of its first byte, a multiple of 4 KiB, and the owner
+    /// that keeps the memory valid until it is dropped. Called of a backend that
+    /// [`Self::allocates`].
+    fn alloc_pinned(
+        &self,
+        _bytes: u64,
+        _node: Option<u32>,
+        _device: u32,
+    ) -> Result<(usize, Box<dyn Any + Send + Sync>), Error> {
+        Err(Error::Invalid(format!(
+            "backend {} allocates no pinned memory",
+            self.name()
+        )))
+    }
     /// Where peers' backends of this name read what this backend lends ([`Self::lend`]), carried
     /// in the agent's metadata; `None` of a backend that lends nothing. A read of a peer's lend
     /// is a move whose source ([`Source::Remote`]) names the peer backend's address.

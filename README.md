@@ -63,14 +63,25 @@ host has no `libtpu`, and the check passes without it.
 The HBM client relies on these behaviours of the pinned jax, jaxlib and libtpu. Each is reached
 through a public entry point, but none is documented as stable, so the client checks the pins at
 import, and a new release needs a TPU run before its pins move:
-- **A pinned pool's slot is imported without a copy.** `jax.dlpack.from_dlpack(..., copy=False)`
-  imports host memory offered as DLPack's `kDLTPUHost` (20 in DLPack's `dlpack.h`) as a
-  `pinned_host` array, once the memory is registered for DMA with `Client.dma_map` (and released
-  with `Client.dma_unmap`) of the device's `client`. jax 0.12.1's changelog describes the
-  `kDLTPUHost` import; `dma_map` and `dma_unmap` are typed in jaxlib 0.12.1's stubs
-  (`jaxlib/_jax/__init__.pyi`) and wrap PJRT's public `PJRT_Client_DmaMap` and
-  `PJRT_Client_DmaUnmap` (`xla/pjrt/c/pjrt_c_api.h`); jax's own
-  `tests/array_interoperability_test.py` (`testTpuHostBufferDmaMap`) uses them together.
+- **The pinned memory a device moves is jax's own, allocated for that device.** The HBM backend
+  allocates each device's pools and rings as `pinned_host` arrays of that device (`jax.device_put`
+  to a sharding of `memory_kind="pinned_host"`), and the host reads and writes them at their
+  `jax.Array.unsafe_buffer_pointer()`. It maps no memory for DMA itself, and calls no jaxlib
+  binding.
+- **A slot of such an array is imported without a copy, on the device that allocated the array
+  only.** `jax.dlpack.from_dlpack(..., copy=False)` imports host memory offered as DLPack's
+  `kDLTPUHost` (20 in DLPack's `dlpack.h`) as a `pinned_host` array of the device named; jax
+  0.12.1's changelog describes the `kDLTPUHost` import. Own-device imports only, as measured on a
+  v5p host on 12-19 under each of libtpu's `pinned_host` allocation modes: a device imports a
+  whole array, its first page and a page inside it, and moves in place both ways through the
+  import; every other device of the host refuses the same slots ("data must be already DMA mapped
+  for the given location"), and a larger premapped buffer changes nothing. So the client imports
+  a slot only on the device whose `pinned_host` array holds it, and asserts it. A move between a
+  device and pinned memory allocated for another device, or not allocated by the backend, runs
+  through a ring that the backend allocated for the device: one more host copy, with no import
+  across devices. The same measurement found that `jax.device_put` of one device's import into
+  another device's HBM works but runs at 2.5–2.9 GB/s, against 26.3–26.6 GB/s into the same
+  device's (64 MiB puts).
 - **A move out of a device lands in its slot itself.** The client copies a region's words into
   its slot, imported as above, by a `jax.jit` program that donates the slot (`donate_argnums`)
   and returns a `pinned_host` array of its shape (`out_shardings`; jax's "Memory spaces and host
@@ -79,8 +90,8 @@ import, and a new release needs a TPU run before its pins move:
   output's address: where it is not the slot, as on CPU, the output is copied into the slot and
   counted in `HbmBackend.counters["slot_copies"]`.
 - **A `pinned_host` array's buffer pointer is a host address.** `jax.Array.unsafe_buffer_pointer`
-  is declared on `jax.Array`, and the client compares it with the slot's address and copies out
-  of the memory at that address.
+  is declared on `jax.Array`. The agent's pools and rings are the memory at that address, and the
+  client compares it with a slot's address and copies out of the memory at that address.
 - **`CLIENT_OPTIONS` is a libtpu client option.** `pinned_host_allocation_mode: recycle` reuses a
   freed `pinned_host` buffer for the next of its size, which libtpu 0.0.53.1 parses but no
   release documents. It is passed through jax's documented `jax_pjrt_client_create_options`.
@@ -177,7 +188,7 @@ import tpu_xfer_jax as xjax
 nbytes = 1 << 30
 device = jax.local_devices()[0]
 agent = xfer.Agent("loader")
-agent.add_backend(xjax.HbmBackend(client=device.client))
+agent.add_backend(xjax.HbmBackend())  # before the pools: it allocates them
 
 # A device region is a 1-D uint32 array of whole 4 KiB pages; reshape or bitcast it on the device.
 (hbm,) = agent.register_device(jax.device_put(np.zeros(nbytes // 4, np.uint32), device))
@@ -208,7 +219,7 @@ async fn main() -> Result<(), tpu_xfer::Error> {
     let grant = src.expose(&region.descs(), ExposeOpts::read(Duration::from_secs(30)))?;
 
     let peer = dst.load_remote(&src.local_meta())?;
-    let pool = dst.alloc_pinned(64 << 20, 8 << 20, None)?;
+    let pool = dst.alloc_pinned(64 << 20, 8 << 20, None, None)?;
     let req = dst.request(
         Side::Remote(peer, grant),
         Side::Local(pool.descs()),
@@ -228,12 +239,11 @@ Every call that waits releases the GIL.
 
 | Name | Kind | Description |
 |---|---|---|
-| `Agent(name, listen=None, max_posted=1024, threads_per_node=24, tcp_streams=None, memcpy_part_bytes=4 MiB, chunk_crc=True, nics=None, runtime_workers=None)` | class | One per process: registers memory, grants peers access to it, and plans requests. With `listen` (`ip:port`) it serves its grants and takes writes. `runtime_workers` sets the worker threads of the runtime the process's transfers run on, which the first agent starts (by default `network()["runtime_workers"]`) |
+| `Agent(name, listen=None, max_posted=1024, threads_per_node=24, tcp_streams=None, memcpy_part_bytes=4 MiB, chunk_crc=True, nics=None, runtime_workers=None, ring_slots_per_device=2)` | class | One per process: registers memory, grants peers access to it, and plans requests. With `listen` (`ip:port`) it serves its grants and takes writes. `runtime_workers` sets the worker threads of the runtime the process's transfers run on, which the first agent starts (by default `network()["runtime_workers"]`). `ring_slots_per_device` sets the slots of the agent's rings per device a ring serves (each of the HBM backend's rings serves one device), at least the moves the HBM backend keeps in flight per device |
 | `Agent.name`, `Agent.stats()` | property, method | The agent's name; its age, TCP streams, bytes and rates per NIC, memcpy parts and CRC time |
-| `Agent.alloc_pinned(nbytes, piece_bytes=512 MiB, numa=None)` | method | Pinned host memory in DMA pieces, bound to a NUMA node (by default, the TPUs' node) and faulted in there |
-| `Agent.alloc_device_pools(bytes_per_device, piece_bytes=512 MiB)` | method | One pinned pool per NUMA node of the TPUs, sized per device on the node |
+| `Agent.alloc_pinned(nbytes, piece_bytes=512 MiB, numa=None, device=None)` | method | Pinned host memory in pieces, bound to a NUMA node (by default, the TPUs' node) and faulted in there. Once an HBM backend is added, the memory for a `device` given (a jax device) is a `pinned_host` array that the backend allocates for that device (the region's `owner`), placed on the node and in huge pages as the agent's own memory is, as far as the kernel moves the pages jax faulted in: it moves to and from that device in one hop, and to and from other devices through a ring. Without a `device` it is the agent's own memory, which moves to and from devices through a ring |
 | `Agent.register_host(buffer)` | method | Registers a C-contiguous buffer of pageable memory in place; a read-only buffer is a source only |
-| `Agent.register_host_ptr(address, nbytes, owner, pinned=False, piece_bytes=None)` | method | Registers host memory that `owner` keeps alive, such as another library's pinned buffer |
+| `Agent.register_host_ptr(address, nbytes, owner, pinned=False, piece_bytes=None)` | method | Registers host memory that `owner` keeps alive, such as another library's pinned buffer. The HBM backend moves none of it directly: its moves to and from HBM run through a ring |
 | `Agent.register_file(path, nbytes, direct=False, write=False)` | method | Registers a file; `direct` for `O_DIRECT`, `write` to create and grow it |
 | `Agent.register_object(url, nbytes=None)` | method | Registers an object (`gs://bucket/key`, or a path in a local directory); a looked-up GCS object is read at its generation |
 | `Agent.register_device(array, nodes=None, backend=None)` | method | Registers each addressable shard of a 1-D uint32 jax array as a device region |
@@ -292,11 +302,11 @@ Exceptions all derive from `tpu_xfer.Error`:
 
 | Name | Kind | Description |
 |---|---|---|
-| `HbmBackend(thread_name=..., puts_in_flight=2, h2d_in_flight=2, client=None, import_pinned=import_pinned)` | class | The `hbm` backend: pinned host memory to and from HBM, as batched memory-kind `jax.device_put`s on a thread of its own; pass it to `Agent.add_backend` |
+| `HbmBackend(thread_name=..., puts_in_flight=2, h2d_in_flight=2, import_pinned=import_pinned)` | class | The `hbm` backend: pinned host memory to and from HBM, as batched memory-kind `jax.device_put`s on a thread of its own; pass it to `Agent.add_backend` before allocating the agent's pools |
+| `HbmBackend.alloc_pinned(nbytes, node, device)` | method | The agent's backend protocol: the pinned memory of a device's pools and rings, a `pinned_host` array of that device (`device`, its jax `id`) that jax allocates, and its address |
 | `HbmBackend.to_host(copies, done=None)`, `.call(fn)`, `.stop()`, `.close(timeout_s=30.0)` | method | Use outside an agent: queue device-to-host copies or a call on the backend's thread; stop it |
 | `HbmBackend.counters`, `.timings` | attribute | The backend thread's counters, `slot_copies` among them (the moves out of a device whose output was copied into its slot, not aliased to it); the last batches' timings |
-| `PoolMapping(client, pool, start=True)` | class | Registers a pinned pool for a device's DMA, piece by piece, on a thread of its own |
-| `import_pinned(slot, device)` | function | A slot of a mapped pool as a `pinned_host` jax array, with no copy |
+| `import_pinned(slot, device)` | function | A slot of host memory the device's DMA reaches, such as a `pinned_host` array of that device's, as a `pinned_host` jax array, with no copy |
 | `to_device(pinned, device)` | function | A `pinned_host` array put to a device's HBM |
 | `put_waves(puts, in_flight)` | function | `(array, sharding)` puts issued in waves of one per device, a few waves in flight |
 | `device_numa(devices, sys_root="/sys", log_dir=None, wait_s=0.0)` | function | Each device's TPU PCI function and NUMA node, as far as the host tells them; libtpu's log is read only from `log_dir` |
@@ -314,7 +324,7 @@ Items at the crate root:
 
 | Item | Kind | Description |
 |---|---|---|
-| `Agent` | struct | One per process. `new(name, AgentConfig)`, `name`, `topology`, `stats`, `alloc_pinned`, `alloc_device_pools`, `add_backend` |
+| `Agent` | struct | One per process. `new(name, AgentConfig)`, `name`, `topology`, `stats`, `alloc_pinned`, `add_backend` |
 | `Agent::register_host` / `register_host_readonly` (unsafe), `register_vec`, `register_file`, `register_object` (async, feature `gcs`), `register_device`, `register_device_for` | methods | Register host memory by pointer, an owned `Vec`, a file, an object, or device memory that an added backend moves |
 | `Agent::local_meta`, `load_remote`, `connect` (async) | methods | Metadata out, a `Peer` in, and opening streams ahead of time |
 | `Agent::expose`, `expose_pending`, `landed`, `landed_summed`, `land`, `land_summed`, `withdraw` (async), `revoke` | methods | Grants: whole, pending and armed per descriptor, taken back, ended |
@@ -379,7 +389,7 @@ These hold in Python and in Rust:
   local directory), and TPU HBM (through `tpu_xfer_jax`).
 - **Multi-hop routes.** A pair that no backend moves runs as two hops through a ring of pinned host
   memory, in chunks. The hops overlap, so a two-hop request takes about its slowest hop, but for
-  the two rings named in "Known limits": pageable → HBM and GCS → HBM.
+  the rings named in "Known limits": pageable → HBM, HBM → pageable and GCS → HBM.
 - **Cross-host TCP:** each chunk is striped over many streams to a peer (32 per NIC by default, up
   to 128), and over both NICs on two-NIC hosts. A peer's HBM is read through the peer's own ring.
 - **Grants:** a random token, a use count and a deadline per grant, and revocable. Write grants.
@@ -399,8 +409,13 @@ These hold in Python and in Rust:
   that is the program's input in a layout other than row-major is first copied by XLA, and that
   copy flushes and quiets as well.
 - **Completion, cancel, deadlines, admission and notifications** on every request.
-- **NUMA-aware.** Pinned pools are placed on the TPUs' node. Worker threads are pinned per node and
-  copy on the node of the memory they read. Large copies use non-temporal stores.
+- **NUMA-aware.** Pinned pools are placed on the TPUs' node, or on the node named, in huge pages
+  where the host has them: bound to it before their first touch, or, where the HBM backend
+  allocates them, bound to it once allocated, the pages jax has already faulted in moved there
+  and collapsed into huge pages, as far as the kernel moves them (on v5p, none: see "Known
+  limits"). Each device's ring is placed on the device's node in the same way. Worker threads are
+  pinned per node and copy on the node of the memory they read. Large copies use non-temporal
+  stores.
 - **Disk:** `O_DIRECT` reads and writes, aligned as the filesystem requires.
 - **GCS:** ranged GETs, many in flight, each landing in place with its CRC-32C. Throttled requests
   are retried. A looked-up object is read at its generation, so a replaced object fails the read
@@ -434,6 +449,13 @@ Legend:
 | **object** | D | D | R | – | R |
 | **HBM** | R | D | R | – | – |
 
+Pinned memory is one end of a **D** pair with a device's HBM where the HBM backend allocated it
+for that device: the agent's pools for the device (`alloc_pinned(..., device=d)`) and its rings
+once the backend is added. Other pinned memory, registered by address
+(`register_host_ptr(..., pinned=True)`), allocated before the backend was added or for no device,
+or allocated for another device, moves to and from HBM as pageable memory does: **R**, through a
+ring the backend allocated for the device.
+
 **Across hosts** (a read into this host. A write to a peer is the peer's read of a one-use grant, so
 each cross-host pair is listed once):
 
@@ -446,10 +468,97 @@ Backends: `memcpy` (host to host in one process), `disk`, `object`, `tcp` (host 
 processes or hosts) and `hbm` (pinned to and from HBM, in `tpu_xfer_jax`). Two processes on one
 host reach each other over loopback TCP.
 
+## Experimental backends
+
+`tpu_xfer_jax.experimental` holds backends built on experimental JAX APIs. `import tpu_xfer_jax`
+does not import the module, and no agent has one of its backends unless its caller adds it.
+
+### `jax_transfer`: a peer's HBM into HBM through jax's transfer server
+
+`JaxTransferBackend` reads a peer's device regions into this process's device regions through a
+jax transfer server (`jax.experimental.transfer`), one per backend, instead of the peer's pinned
+ring and tcp. Each side adds a backend. The source lends descriptors of regions bound to its
+backend, and the reader reads them into regions bound to its own, in one batch:
+
+```python
+import jax
+import numpy as np
+import tpu_xfer as xfer
+from jax.sharding import SingleDeviceSharding
+from tpu_xfer_jax.experimental import JaxTransferBackend
+
+device = jax.local_devices()[0]
+# On each host: the backend on the devices' client, on an address of the host that peers reach.
+agent = xfer.Agent("engine-0")
+backend = JaxTransferBackend(device.client, "10.0.0.5")
+agent.add_backend(backend)
+
+# The source lends a region bound to its backend, a descriptor at a time.
+x = jax.device_put(np.arange(1 << 20, dtype=np.uint32), device)
+(region,) = agent.register_device(x, backend=backend.name)
+grant = agent.expose_pending([(region.nbytes,)], via=backend.name)
+agent.land(grant, 0, region.desc(0, region.nbytes))
+
+# The reader, an agent of another process with a backend of its own, lands it in a region of a
+# struct; the source's metadata and the grant travel to it as bytes.
+peer = reader.load_remote(meta)
+spec = jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=SingleDeviceSharding(device))
+(into,) = reader.register_device(spec, backend=backend.name)
+reader.request(xfer.Remote(peer, grant), into.descs()).post().wait()
+landed = into.owner.array
+```
+
+- **What it moves.** Each lent descriptor lands whole, either in the whole of a region of its
+  shape and dtype (any shape and dtype; a region of a `jax.ShapeDtypeStruct` holds the struct
+  until then) or in part of a region of words (1-D uint32), written in place. A source lends a
+  whole region, or part of a region of words, which is copied on the device as it is lent.
+- **Integrity.** The source takes the device checksum of the raw bits it lends, as it lends them.
+  The reader checks the bits that landed against it before they go in the region, and a mismatch
+  fails the read with an `IntegrityError` that names the source descriptor. The descriptors' own
+  device sums are checked too. The check covers the bytes from the source's device to the
+  reader's, where the `tcp` route's CRC-32C covers them from host memory to host memory.
+- **Deadlines, cancels and connections.** A pull still waiting at its request's deadline has its
+  connection poisoned, which fails it, and a cancel poisons the request's connections. A pull that
+  fails is logged and fails its request; later requests connect again. A request's pulls from a
+  peer share a connection, kept idle for the next request from that peer once they have landed.
+- **Versions.** jax and jaxlib 0.12.1 exactly, `tpu_xfer_jax`'s pins, checked as the module is
+  imported. `jax.experimental.transfer` ships in jax and jaxlib, so the backend needs no extra.
+- **Rates.** Measured on v5p on 12-20, a peer's HBM into HBM, 16 GiB, in one job: 15.7–20.3 GB/s
+  over five sets of 3 timed rounds, with no error, 0.80–0.97x the same pair through the peer's
+  ring and tcp in the same rounds (20.3 against 21.0 GB/s with that route's default chunks), and
+  0.88–1.10x plain TCP.
+
+Caveats:
+- **An experimental JAX API.** jax's API compatibility policy lets anything in `jax.experimental`
+  change or go in any release without warning, and jax documents `jax.experimental.transfer`
+  only by its docstrings. The backend also poisons connections with a private method of jaxlib's
+  (`_poison_connection`). So its pins move only once its tests pass on a new release, and its
+  module is the one exception to the rule that the code uses only public jax APIs.
+- **Host memory.** jaxlib registers 2 × `parallel_copies` × `transfer_bytes` of host memory for
+  each server's DMA as it starts: 16 GiB at the defaults (32 copies of 256 MiB, over 16 TCP
+  streams), held for the life of the process. As jaxlib 0.12.1's source reads, the server stages
+  the bytes through that memory and TCP at both ends: no path skips host memory.
+- **No arm is taken back.** jaxlib's server cannot take an arm back, and drops an expired one only
+  as it takes the next, which the backend makes it do every second. A descriptor withdrawn, or of
+  a grant ended, stays readable with the bytes it was lent with until its grant's deadline. Its
+  array is held until then, so a region's array lent whole must not be donated meanwhile, and the
+  descriptor is not lent again before then.
+- **One read of each lend.** A lent descriptor is read once and whole: a request that splits one
+  across destination descriptors is refused.
+
+| Name | Kind | Description |
+|---|---|---|
+| `JaxTransferBackend(client, host, transports=16, parallel_copies=32, transfer_bytes=256 MiB, pulls=64)` | class | The `jax_transfer` backend, its server on `client` at `host`, its pulls on `pulls` threads; pass it to `Agent.add_backend` |
+| `JaxTransferBackend.address`, `.armed()`, `.sweep()` | attribute, method | The server's address, which the agent's metadata carries; the arms not yet swept; a sweep now |
+| `JaxTransferBackend.connects`, `.sweeps`, `.poisoned` | attribute | The connections made (spares among them), the sweeps that dropped expired arms, the connections poisoned |
+| `check_versions()` | function | The version check run at import |
+
 ## Performance
 
-Every supported pair, measured in one TPU v5p-16 job of two hosts. Each pair ran once untimed as a
-warm-up, then in 3 timed rounds; the table gives the median, and the landed bytes were checked by
+Every supported pair, measured in TPU v5p-16 jobs of two hosts. The pairs between HBM and pinned
+or pageable memory, peer host → HBM, peer HBM → pinned and peer HBM → HBM were measured in one job
+on 12-20, every other pair in one job on 12-16. Each pair ran once untimed as a warm-up, then in 3
+timed rounds; the table gives the median, and the landed bytes were checked by
 CRC-32C (for the HBM pairs, against the source). Each baseline is the raw or JAX-native path for
 the same bytes, timed in the same round on warm connections and clients. The ratio is the median
 of each round's tpu-xfer rate over that round's baseline, so it can differ from the ratio of the two
@@ -470,11 +579,11 @@ differ.
 
 | Pair | tpu-xfer | Same-job baseline | Ratio |
 |---|---|---|---|
-| pinned → HBM | 111.2 | `jax.device_put` loop: 116.3; the same loop from tpu-xfer's pool: 115.6 | 0.957x; 0.962x |
-| HBM → pinned | 109.7 | `jax.device_put` loop: 111.9 | 0.98x |
-| pageable → HBM † | 79.7 | `jax.device_put` loop: 116.3; tpu-xfer pinned → HBM: 111.2 | 0.685x; 0.716x |
-| pageable → HBM, from a buffer just written † | 80.8 | `jax.device_put` loop: 116.3; tpu-xfer pinned → HBM: 111.2 | 0.695x; 0.727x |
-| HBM → pageable | 68.5 | `jax.device_put` loop: 111.9 | 0.612x |
+| pinned → HBM | 111.0 | `jax.device_put` loop: 116.1; the same loop from tpu-xfer's pool: 115.4 | 0.956x; 0.962x |
+| HBM → pinned | 106.7 | `jax.device_put` loop: 109.6 | 0.974x |
+| pageable → HBM † | 82.7 | `jax.device_put` loop: 116.1; tpu-xfer pinned → HBM: 111.2 | 0.713x; 0.745x |
+| pageable → HBM, from a buffer just written † | 82.7 | `jax.device_put` loop: 116.1; tpu-xfer pinned → HBM: 111.2 | 0.712x; 0.745x |
+| HBM → pageable | 66.0 | `jax.device_put` loop: 109.6 | 0.604x |
 | disk → HBM | 0.183 | `O_DIRECT` reads: 0.183 | 1.0x |
 | GCS → HBM | 4.53 | ranged GETs: 10.90 | 0.416x |
 | pageable → pinned | 88.3 | node-local copy, 24 threads: 91.4 | 0.969x |
@@ -494,11 +603,11 @@ differ.
 | HBM → disk | 0.180 | `O_DIRECT` writes: 0.175 | 1.029x |
 | peer host → pinned | 18.9 | plain TCP: 18.1 | 1.025x |
 | peer host → pageable | 21.2 | plain TCP: 18.1 | 1.105x |
-| peer host → HBM | 20.7 | plain TCP: 18.1 | 1.078x |
+| peer host → HBM | 21.0 | plain TCP: 18.4 | 1.15x |
 | peer host → disk | 0.182 | `O_DIRECT` writes: 0.175 | 1.04x |
-| peer HBM → pinned | 21.1 | plain TCP: 18.1 | 1.102x |
+| peer HBM → pinned | 21.5 | plain TCP: 18.4 | 1.164x |
 | peer HBM → pageable | 21.2 | plain TCP: 18.1 | 1.107x |
-| peer HBM → HBM | 20.5 | plain TCP: 18.1 | 1.071x |
+| peer HBM → HBM | 21.0 | plain TCP: 18.4 | 1.144x |
 | peer HBM → disk | 0.182 | `O_DIRECT` writes: 0.175 | 1.04x |
 
 † Below the release bar for pageable → HBM: at least 75 GB/s and at least 0.8x tpu-xfer's pinned →
@@ -507,25 +616,36 @@ HBM. See "Known limits".
 The baselines: the `jax.device_put` loop puts 32 MiB at a time from `pinned_host` memory, 2 in
 flight a chip; ranged GETs are 16 MiB, 512 in flight, through one client; plain TCP is 32 streams,
 one Python thread each, timed once 8 GiB have already landed on the same streams. Plain TCP timed
-from its first connect ran at 13.1 GB/s in the same job.
+from its first connect ran at 13.1 GB/s in the job on 12-16.
 
 ## Known limits
 
-- **Pageable → HBM runs at about 0.69–0.73x of pinned → HBM:** about 80 GB/s against 111 on a v5p
-  host (77–81 GB/s on the two hosts measured), below the release bar of 0.8x. The source buffer
-  sits in one socket's memory. That socket serves every read of the copy into the pinned ring, and
-  also the ring's writes and DMA reads for the two chips attached to it: about two bytes of memory
-  traffic for each byte moved, which bounds the rate. Where the rate matters, keep the source in
-  pinned memory.
-- **GCS → HBM runs at 4.5 GB/s, 0.42x a direct read of the object into host memory** (10.9 GB/s).
-  The ring's 16 slots of 64 MiB are each read as 4 GETs of 16 MiB, so the ring keeps 64 GETs in
-  flight, against 512 for a direct read.
+- **Pageable → HBM and HBM → pageable run at rates that vary by host.** At 64 MiB chunks on the two
+  v5p hosts measured, pageable → HBM ran at 64–83 GB/s, 0.57–0.74x of pinned → HBM's 111, below
+  the release bar of 0.8x, and HBM → pageable at 52–66 GB/s. Each of these moves runs through a
+  ring that the HBM backend allocates for the device as a `pinned_host` array, and libtpu puts
+  that array's pages on the NUMA nodes it picks and locks them in memory as it allocates them, so
+  the kernel moves none of them to the node asked for: the memory the process holds locked grew by
+  the size of each allocation, and the nodes of every allocation's pages were the same after the
+  move as before. So the rate depends on how the rings' pages fall across the two sockets, which
+  differs from host to host. Where the rate matters, keep the source or the destination in a pool
+  allocated for the device (`alloc_pinned(..., device=d)`).
+- **GCS → HBM ran at 4.5 GB/s, 0.42x a direct read of the object into host memory** (10.9 GB/s,
+  on 12-16). A ring reads each 64 MiB chunk into a slot of its own as 4 GETs of 16 MiB, so it keeps
+  at most 4 GETs in flight for each of its slots, against 512 for a direct read.
 - **GCS writes run at 0.69–0.79 GB/s, 0.68–0.85x a raw multipart upload of the same bytes** (0.95
   GB/s): pinned → GCS 0.69 (0.68x), pageable → GCS 0.79 (0.85x). The cause is not yet diagnosed.
-- **A cross-host request on v5p runs at 19–21 GB/s on streams that have just carried traffic, and
+- **A cross-host request on v5p runs at 19–21.5 GB/s on streams that have just carried traffic, and
   at about 13 GB/s on streams that are new or have been idle for a few seconds.** Every TCP flow on
-  these pods ramps up over its first second or so, plain TCP included: 18.1 GB/s once its streams
-  carry traffic, 13.1 timed from the first connect.
+  these pods ramps up over its first second or so, plain TCP included: 18.1–18.4 GB/s once its
+  streams carry traffic, 13.1 timed from the first connect.
+- **Pinned memory that the HBM backend did not allocate for a device moves to and from that device
+  through a ring.** tpu-xfer maps no memory for a device's DMA, and on v5p a device imports only
+  the `pinned_host` memory allocated for it: a buffer registered by address, a pool allocated
+  before the backend was added or for no device, and a pool allocated for another device each
+  take the extra host copy of the device's ring, as pageable memory does. A request with any such
+  move runs every move of it through rings. Allocate a pool per device with
+  `alloc_pinned(..., device=d)` after `add_backend`, or copy into one.
 - **TCP is the only network transport.** There is no RDMA backend, and no `ici` transport for HBM
   → HBM within a slice. HBM → HBM on one host is not supported.
 - **No ring route ends in an object.** An object is written in one upload, so HBM → GCS, disk → GCS
@@ -551,14 +671,14 @@ from its first connect ran at 13.1 GB/s in the same job.
 
 | Feature | Status | Notes |
 |---|---|---|
-| `ici` transport | Not started | HBM → HBM within a slice, over the inter-chip interconnect |
+| `ici` transport | Not planned | HBM → HBM within a slice, over the inter-chip interconnect. Multi-controller JAX has no one-sided ICI path: collectives, Pallas remote copies and cross-process `jax.device_put` all need matching calls in lockstep from the processes of one `jax.distributed` cluster, and moves across slices go over DCN. To revisit if two multi-controller engines ever share one slice |
 | RDMA backend | Not started | One-hop HBM → remote HBM where the platform exposes RDMA. The TPU hosts measured here show no RDMA device |
 | Shared-memory backend | Not started | Two processes on one host at memcpy rates, or with no copy at all, in place of loopback TCP |
 | Peer segment store with a write-behind queue | Not started | KV segments held at a peer and written back to an object store in the background |
 | Warm-up arm | Proposed | Each chunk server keeps a warm-up arm, so a pair's TCP streams reach line rate before the first real pull |
 | io_uring disk backend | Not started | Would replace the disk backend's thread pool if it falls short of raw disk rates |
 | C ABI | Not started | A C header over the agent, for runtimes outside Rust and Python |
-| More GETs in flight for GCS → HBM | Not started | A ring whose source is an object keeps about 512 GETs in flight, as a direct read does, by cutting each 64 MiB chunk into 32 GETs of 2 MiB. Today the ring keeps 64 GETs of 16 MiB in flight and runs at 0.42x a direct read. First, measure raw GETs of 2 MiB, to see whether GETs that small reach the rate of 16 MiB GETs |
+| More GETs in flight for GCS → HBM | Not started | A ring whose source is an object keeps about 512 GETs in flight, as a direct read does, by cutting each 64 MiB chunk into 32 GETs of 2 MiB. Today a ring keeps at most 4 GETs of 16 MiB in flight for each of its slots, and GCS → HBM ran at 0.42x a direct read. First, measure raw GETs of 2 MiB, to see whether GETs that small reach the rate of 16 MiB GETs |
 | Split-ring routing for pageable sources | Not started | For a chip on the source's socket, every other chunk of a pageable → HBM request goes through the ring on the other socket, so that each socket carries about 1.5 bytes of memory traffic for each byte moved, not 2. The predicted ceiling is 118–126 GB/s, above pinned → HBM's 111; it has not been measured |
 | Arm-ready-ordered tcp pulls | Not started | A tcp read's cost per descriptor flat in its descriptors. Today a read waits for every descriptor's arm at once, each wait on a stream of its own: about 26 µs a descriptor at 2,048 descriptors on v5p, 79 µs at 32,768. Bounding the waits at once to the read's streams makes it flat (11–13 µs a descriptor from 256 to 32,768 descriptors on a CPU host), but a bound on waits that block can deadlock against a lender that arms in its own order, as a lent ring does once its slots are full. A bound free of deadlock needs pulls started in the order the arms come, from a watch of the read's arms, or an arm query that neither blocks nor holds a stream, behind a wire bump. A watch is sent again for the arms still pending, so a grant armed one descriptor at a time costs O(pending²) bytes of watches |
 | Backend capability flags and a versioned backend ABI | Partly done, after 0.0.1 | Flags a caller can query for what each backend does (as NIXL's backends report remote, local, notification and cancel support), and a version of the `Backend` trait and the Python backend protocol that `add_backend` checks for an exact match, so that a backend built for another version is refused at once. Today a backend declares only the memory-kind pairs it moves and whether it lends to peers, a segment store reports its capabilities (`caps`), a peer's metadata says whether it answers watches of arms, and only the wire between agents is versioned with an exact match (`WIRE_VERSION`) |

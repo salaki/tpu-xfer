@@ -2,7 +2,8 @@
 //! advised for transparent huge pages where the host has them. The pool is split into equal
 //! pieces and no slot crosses a piece boundary, so that each slot lies within one piece and each
 //! piece can be registered for DMA on its own. Slots are allocated first-fit from the start of
-//! the pool.
+//! the pool. The pool's placement (a node's preference, huge-page advice) also places memory
+//! that another allocator mapped, with the moves and collapses that place pages already there.
 
 use std::path::Path;
 use std::ptr::NonNull;
@@ -18,6 +19,8 @@ pub const PAGE: usize = 4096;
 
 /// `mbind`'s policy for "allocate on this node, falling back to others when it is full".
 const MPOL_PREFERRED: libc::c_int = 1;
+/// `move_pages`'s flag for "move the pages that only this process maps".
+const MPOL_MF_MOVE: libc::c_int = 1 << 1;
 
 /// The bytes of a transparent huge page, if the host backs anonymous memory with them; None where
 /// its THP mode is `never` or THP is not built in.
@@ -64,6 +67,109 @@ pub fn is_live(id: u64) -> bool {
     LIVE_IDS.lock().unwrap().contains(&id)
 }
 
+/// `Invalid` unless `piece` is a positive multiple of [`PAGE`] that divides `len`, a positive
+/// length: the pieces a pool of `len` bytes is cut in.
+pub(crate) fn check_pieces(len: usize, piece: usize) -> Result<()> {
+    if piece == 0 || !piece.is_multiple_of(PAGE) || len == 0 || !len.is_multiple_of(piece) {
+        return Err(Error::Invalid(format!(
+            "pool of {len} bytes in pieces of {piece}: the piece must be a positive \
+             multiple of {PAGE} that divides the pool"
+        )));
+    }
+    Ok(())
+}
+
+/// Makes the pages of `len` bytes at `addr`, a page, prefer NUMA node `node`: the pages faulted
+/// from now on are placed there while it has room; the pages already there stay.
+pub(crate) fn prefer_node(addr: usize, len: usize, node: u32) -> Result<()> {
+    if node >= 63 {
+        return Err(Error::Invalid(format!("NUMA node {node} is not below 63")));
+    }
+    let mask: u64 = 1 << node;
+    // SAFETY: mbind over memory of this process's, with a one-word node mask; the kernel reads
+    // `maxnode - 1` bits of it.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_mbind,
+            addr,
+            len,
+            MPOL_PREFERRED,
+            &mask as *const u64,
+            64usize,
+            0u32,
+        )
+    };
+    if rc != 0 {
+        return Err(os_error(format!(
+            "mbind of {len} bytes at {addr:#x} to NUMA node {node}"
+        )));
+    }
+    Ok(())
+}
+
+/// Advises `len` bytes at `addr`, a page, for transparent huge pages where the host has them: the
+/// pages faulted there from now on are huge where the kernel can give them, compacting memory for
+/// them under THP's defrag mode `madvise`, and a collapse ([`collapse`]) makes huge pages of those
+/// already there.
+pub(crate) fn advise_huge(addr: usize, len: usize) -> Result<()> {
+    if thp_bytes().is_none() {
+        return Ok(());
+    }
+    // SAFETY: advice over memory of this process's.
+    let rc = unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_HUGEPAGE) };
+    if rc != 0 {
+        return Err(os_error(format!(
+            "madvise of {len} bytes at {addr:#x} for huge pages"
+        )));
+    }
+    Ok(())
+}
+
+/// The pages [`move_to_node`] asks the kernel to move in one call.
+const MOVE_PAGES: usize = 4096;
+
+/// Moves the resident pages of `len` bytes at `addr`, a page, to NUMA node `node`, as far as the
+/// kernel moves them: it moves no page pinned for DMA, and no page of a node the process may not
+/// use. A batch of pages of which none is on `node` once the call ends, nor unfaulted, ends the
+/// moves, so that a range the kernel will not move costs one batch's attempt.
+pub(crate) fn move_to_node(addr: usize, len: usize, node: u32) {
+    let pages: Vec<usize> = (addr..addr + len).step_by(PAGE).collect();
+    for batch in pages.chunks(MOVE_PAGES) {
+        let mut at: Vec<*mut libc::c_void> = batch.iter().map(|&p| p as *mut _).collect();
+        let to = vec![node as libc::c_int; batch.len()];
+        let mut status: Vec<libc::c_int> = vec![0; batch.len()];
+        // SAFETY: move_pages of pages of this process's own memory, each array of the batch's
+        // length.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_move_pages,
+                0,
+                batch.len() as libc::c_ulong,
+                at.as_mut_ptr(),
+                to.as_ptr(),
+                status.as_mut_ptr(),
+                MPOL_MF_MOVE,
+            )
+        };
+        let moved = |&s: &libc::c_int| s == node as libc::c_int || s == -libc::ENOENT;
+        if rc < 0 || !status.iter().any(moved) {
+            return;
+        }
+    }
+}
+
+/// Collapses `len` bytes at `addr`, a page, into transparent huge pages where the host has them,
+/// as far as the kernel does: each whole huge page of the range whose pages are all resident and
+/// none pinned for DMA, on the node most of its pages are on. A kernel before Linux 6.1 collapses
+/// none.
+pub(crate) fn collapse(addr: usize, len: usize) {
+    if thp_bytes().is_some() {
+        // SAFETY: advice over memory of this process's. Its failure leaves the pages as they
+        // were, which is all a collapse refused means.
+        unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_COLLAPSE) };
+    }
+}
+
 pub struct Pool {
     id: u64,
     base: NonNull<u8>,
@@ -84,12 +190,7 @@ impl Pool {
     /// prefer that node. Where the host has transparent huge pages, the mapping starts on one and
     /// is advised for them. `piece` must be a positive multiple of [`PAGE`] that divides `len`.
     pub fn new(len: usize, piece: usize, numa_node: Option<u32>) -> Result<Self> {
-        if piece == 0 || !piece.is_multiple_of(PAGE) || len == 0 || !len.is_multiple_of(piece) {
-            return Err(Error::Invalid(format!(
-                "pool of {len} bytes in pieces of {piece}: the piece must be a positive \
-                 multiple of {PAGE} that divides the pool"
-            )));
-        }
+        check_pieces(len, piece)?;
         // Where the host backs memory with transparent huge pages, the mapping starts on a huge
         // page and is advised for them: with THP's defrag mode `madvise`, the kernel's default, only an
         // advised range is compacted for at its faults, so the pages of a pool that is not get
@@ -150,33 +251,9 @@ impl Pool {
         };
         if let Some(node) = numa_node {
             // Before anything touches the pages, so that every page is placed by the policy.
-            pool.prefer_node(node)?;
+            prefer_node(pool.addr(), len, node)?;
         }
         Ok(pool)
-    }
-
-    fn prefer_node(&self, node: u32) -> Result<()> {
-        if node >= 63 {
-            return Err(Error::Invalid(format!("NUMA node {node} is not below 63")));
-        }
-        let mask: u64 = 1 << node;
-        // SAFETY: mbind over this pool's own mapping, with a one-word node mask; the kernel reads
-        // `maxnode - 1` bits of it.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_mbind,
-                self.base.as_ptr(),
-                self.len,
-                MPOL_PREFERRED,
-                &mask as *const u64,
-                64usize,
-                0u32,
-            )
-        };
-        if rc != 0 {
-            return Err(os_error(format!("mbind of the pool to NUMA node {node}")));
-        }
-        Ok(())
     }
 
     /// This pool's id, unique in this process: see [`is_live`].

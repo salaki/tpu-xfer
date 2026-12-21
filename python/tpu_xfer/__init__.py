@@ -116,7 +116,7 @@ __all__ = [
 ]
 
 # At exit, before the interpreter finalizes: every Python backend closed (its thread ended, its
-# batches waited for, its pools' DMA mappings gone while the devices' client is still there), and
+# batches waited for, its regions let go while the devices' client is still there), and
 # no thread of the module's attached to the interpreter after.
 atexit.register(_native._shutdown)
 

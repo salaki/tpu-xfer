@@ -435,9 +435,13 @@ impl ReqOpts {
 const TOO_MANY_POSTED: &str = "too many requests in flight";
 
 /// The bytes of a chunk of a request that moves through a ring, unless its options say.
+// TODO(v5p chunk and in-flight sweep): jax.experimental.transfer moves 256 MiB chunks. Set this
+// from the sweep of chunk bytes and copies in flight that the next v5p cell runs (the xfer_pairs
+// bench's `--chunk_mib` and `--in_flight`), not before: on CPU no rate depends on it.
 pub const CHUNK_BYTES: u64 = 64 << 20;
-/// The slots of a ring of an agent's own per TPU function on its node (at least one): a chunk for
-/// each of the puts an HBM backend keeps in flight per device (`tpu_xfer_jax`'s 2).
+/// The slots of a ring of an agent's own per device it serves, unless its config says
+/// ([`AgentConfig::ring_slots_per_device`]): a chunk for each of the puts an HBM backend keeps in
+/// flight per device (`tpu_xfer_jax`'s 2).
 pub const RING_SLOTS_PER_DEVICE: u64 = 2;
 /// The fewest slots of a ring of an agent's own beyond its devices': chunks whose first hop runs
 /// while the devices' second hops are in flight. A ring holds more where a node's memcpy
@@ -728,6 +732,12 @@ pub struct AgentConfig {
     /// none. A device checksum is still checked where the bytes land in device memory, and disk
     /// and object reads and the other moves within the process keep their CRC-32Cs.
     pub chunk_crc: bool,
+    /// The slots of a ring of the agent's own per device it serves, beside its lookahead
+    /// ([`RING_LOOKAHEAD`]): a ring that a backend allocated for a device serves that device
+    /// alone, and a ring of the agent's own memory every TPU function on its node. At least the
+    /// moves an HBM backend keeps in flight per device; at least 1; default
+    /// [`RING_SLOTS_PER_DEVICE`].
+    pub ring_slots_per_device: u64,
 }
 
 impl Default for AgentConfig {
@@ -744,6 +754,7 @@ impl Default for AgentConfig {
             tcp_streams: None,
             nics: None,
             chunk_crc: true,
+            ring_slots_per_device: RING_SLOTS_PER_DEVICE,
         }
     }
 }
@@ -856,8 +867,12 @@ struct WriteRec {
     deadline: Instant,
 }
 
-/// A NUMA node, if any, and slot bytes: the key of a ring of the agent's own.
-type NodeSlot = (Option<u32>, u64);
+/// A NUMA node, if any, slot bytes, and the backend that allocated the ring's memory and the
+/// device it allocated it for, if one did: the key of a ring of the agent's own.
+type NodeSlot = (Option<u32>, u64, Option<(String, u32)>);
+
+/// A device's NUMA node and id, each if known: what a request's ring of the agent's own is for.
+type NodeDevice = (Option<u32>, Option<u32>);
 
 struct Inner {
     name: String,
@@ -886,8 +901,10 @@ struct Inner {
     memcpy: Arc<MemcpyBackend>,
     #[cfg(feature = "gcs")]
     stores: crate::object::Stores,
-    /// The agent's own rings, by node and slot bytes, and the rings of regions requests named, by
-    /// region and slot bytes, while a request holds them.
+    ring_slots_per_device: u64,
+    /// The agent's own rings, by node, slot bytes and the backend and device they were allocated
+    /// for, and the rings of regions requests named, by region and slot bytes, while a request
+    /// holds them.
     own_rings: Mutex<HashMap<NodeSlot, Arc<Ring>>>,
     named_rings: Mutex<HashMap<(u64, u64), Weak<Ring>>>,
 }
@@ -970,6 +987,11 @@ impl Agent {
                 pool::PAGE
             )));
         }
+        if cfg.ring_slots_per_device == 0 {
+            return Err(Error::Invalid(
+                "ring_slots_per_device of 0: a ring holds a slot a device at least".into(),
+            ));
+        }
         let nics = cfg
             .nics
             .unwrap_or_else(|| topology.nics().cloned().collect());
@@ -1044,6 +1066,7 @@ impl Agent {
                 memcpy,
                 #[cfg(feature = "gcs")]
                 stores: crate::object::Stores::default(),
+                ring_slots_per_device: cfg.ring_slots_per_device,
                 own_rings: Mutex::default(),
                 named_rings: Mutex::default(),
             }
@@ -1088,59 +1111,99 @@ impl Agent {
     /// `bytes` of pinned host memory in pieces of `piece` bytes, bound to NUMA node `numa`
     /// (default: the node of the TPU functions, if they report one; Invalid, naming their nodes,
     /// if they are on more than one) and faulted in by that node's workers before this returns.
-    /// `piece` is a positive multiple of 4 KiB that divides `bytes`.
-    pub fn alloc_pinned(&self, bytes: u64, piece: u64, numa: Option<u32>) -> Result<Region> {
+    /// Where the backend that moves pinned memory into device memory allocates pinned memory
+    /// ([`Backend::allocates`]) and `device` is given, the memory is that backend's for `device`
+    /// ([`RegionInfo::device`]), placed on the node and in huge pages as the agent's own pools
+    /// are, as far as the kernel moves and collapses the pages the backend faulted in, and its
+    /// node is read back from its pages: it moves to and from `device` in one hop, and to and
+    /// from other devices through a ring. Otherwise it is the agent's own, which moves to and from
+    /// devices through a ring where the backend allocates pinned memory. `piece` is a positive
+    /// multiple of 4 KiB that divides `bytes`.
+    pub fn alloc_pinned(
+        &self,
+        bytes: u64,
+        piece: u64,
+        numa: Option<u32>,
+        device: Option<u32>,
+    ) -> Result<Region> {
         let node = match numa {
             Some(n) => Some(n),
             None => self.0.topology.device_node()?,
         };
-        self.pinned_on(bytes, piece, node)
+        self.pinned_on(bytes, piece, node, device)
     }
 
-    /// A pool of pinned host memory per node of the TPU functions, `bytes_per_device` for each
-    /// function on the node, in pieces of `piece` bytes, by node: each pool bound to its node as
-    /// [`Self::alloc_pinned`] binds one, and the pool of the functions that report no node bound
-    /// to none. None on a host without TPU functions.
-    pub fn alloc_device_pools(
+    /// [`Self::alloc_pinned`] for `device`, bound to `node` or to none.
+    fn pinned_on(
         &self,
-        bytes_per_device: u64,
+        bytes: u64,
         piece: u64,
-    ) -> Result<Vec<(Option<u32>, Region)>> {
-        let mut pools = Vec::new();
-        for (node, n) in self.0.topology.devices_by_node() {
-            pools.push((
-                node,
-                self.pinned_on(bytes_per_device * n as u64, piece, node)?,
-            ));
-        }
-        Ok(pools)
-    }
-
-    /// [`Self::alloc_pinned`] bound to `node`, or to none.
-    fn pinned_on(&self, bytes: u64, piece: u64, node: Option<u32>) -> Result<Region> {
-        let mapped = Arc::new(Pool::new(bytes as usize, piece as usize, node)?);
+        node: Option<u32>,
+        device: Option<u32>,
+    ) -> Result<Region> {
+        type Owner = Box<dyn std::any::Any + Send + Sync>;
+        let by = self.0.allocator().zip(device);
+        let (base, owner): (usize, Owner) = match &by {
+            Some((b, device)) => {
+                pool::check_pieces(bytes as usize, piece as usize)?;
+                let (addr, owner) = b.alloc_pinned(bytes, node, *device)?;
+                if !addr.is_multiple_of(pool::PAGE) {
+                    return Err(Error::Backend {
+                        name: b.name().to_string(),
+                        msg: format!("it allocated pinned memory at {addr:#x}, not at a page"),
+                    });
+                }
+                // Placed as a pool of the agent's own is, advised for huge pages and preferring
+                // the node, before the node's workers fault in the pages not yet faulted. The
+                // backend may have faulted pages in already, wherever and in whatever size its
+                // allocator did (on v5p, libtpu's pinned_host arrays land on either node whatever
+                // the node of the thread that puts them, mostly in base pages): the workers move
+                // those to the node and collapse them into huge pages.
+                if let Some(n) = node {
+                    pool::advise_huge(addr, bytes as usize)?;
+                    pool::prefer_node(addr, bytes as usize, n)?;
+                }
+                (addr, owner)
+            }
+            None => {
+                let mapped = Arc::new(Pool::new(bytes as usize, piece as usize, node)?);
+                (mapped.addr(), Box::new(mapped) as Owner)
+            }
+        };
+        // The node the backend's pages already there are moved to, and collapsed on.
+        let placing = node.filter(|_| by.is_some());
         let threads = self.0.workers.threads() as u64;
         let part = (bytes / piece).div_ceil(threads) * piece;
-        let base = mapped.addr();
         let jobs = (0..bytes)
             .step_by(part as usize)
             .map(|at| {
                 let len = part.min(bytes - at) as usize;
+                let at = base + at as usize;
                 Box::new(move || {
+                    if let Some(n) = placing {
+                        pool::move_to_node(at, len, n);
+                    }
                     for page in (0..len).step_by(pool::PAGE) {
-                        // SAFETY: a page of the pool's mapping, which nothing else touches
+                        // SAFETY: a page of the pool's memory, which nothing else touches
                         // before the region is handed out.
-                        unsafe { ((base + at as usize + page) as *mut u8).write_volatile(0) };
+                        unsafe { ((at + page) as *mut u8).write_volatile(0) };
+                    }
+                    if placing.is_some() {
+                        pool::collapse(at, len);
                     }
                 }) as Job
             })
             .collect();
+        // Pages the allocation left unfaulted are faulted on the node. The pages of the
+        // backend's memory that the kernel would not move (pinned for DMA) stay where they are,
+        // so its node is read back from its pages.
         self.0.workers.run_all(node, jobs);
-        let addr = base as *mut u8;
-        let pinned = HostKind::Pinned { piece };
-        // SAFETY: the pool's mapping, kept by its owner, the region.
-        let region = unsafe { self.register_host(addr, bytes, pinned, Box::new(mapped)) }?;
-        if let Some(n) = node {
+        let (kind, memory) = (MemKind::Pinned, Backing::Memory);
+        let bound = node.filter(|_| by.is_none());
+        let (by, device) = by.map(|(b, d)| (b.name().to_string(), d)).unzip();
+        let piece = Some(piece);
+        let region = self.register_mem(kind, base, bytes, piece, memory, None, by, device, owner);
+        if let Some(n) = bound {
             region
                 .0
                 .mem
@@ -1166,17 +1229,19 @@ impl Agent {
         self.0.backends.lock().unwrap().push(backend);
     }
 
-    /// Registers `bytes` of a device's memory, which `owner` holds and only an added backend
-    /// moves, through the region's owner ([`Span::owner`]): kept registered until the region's
-    /// handles and every request on it are dropped. The device is on NUMA node `node`, if known;
-    /// else on the node of the TPU functions, if they are all on one; else on none known.
+    /// Registers `bytes` of the memory of device `device`, which `owner` holds and only an added
+    /// backend moves, through the region's owner ([`Span::owner`]): kept registered until the
+    /// region's handles and every request on it are dropped. `device` is the backend's id of the
+    /// device ([`RegionInfo::device`]). The device is on NUMA node `node`, if known; else on the
+    /// node of the TPU functions, if they are all on one; else on none known.
     pub fn register_device(
         &self,
         bytes: u64,
+        device: u32,
         node: Option<u32>,
         owner: Box<dyn std::any::Any + Send + Sync>,
     ) -> Region {
-        self.device_region(None, bytes, node, owner)
+        self.device_region(None, bytes, device, node, owner)
     }
 
     /// [`Self::register_device`] of memory that only `backend` moves: no other backend is told of
@@ -1186,21 +1251,23 @@ impl Agent {
         &self,
         backend: &str,
         bytes: u64,
+        device: u32,
         node: Option<u32>,
         owner: Box<dyn std::any::Any + Send + Sync>,
     ) -> Region {
-        self.device_region(Some(backend.to_string()), bytes, node, owner)
+        self.device_region(Some(backend.to_string()), bytes, device, node, owner)
     }
 
     fn device_region(
         &self,
         bound: Option<String>,
         bytes: u64,
+        device: u32,
         node: Option<u32>,
         owner: Box<dyn std::any::Any + Send + Sync>,
     ) -> Region {
-        let kind = MemKind::Device;
-        let region = self.register_mem(kind, 0, bytes, None, Backing::Device, bound, owner);
+        let (kind, memory, device) = (MemKind::Device, Backing::Device, Some(device));
+        let region = self.register_mem(kind, 0, bytes, None, memory, bound, None, device, owner);
         let one = || self.0.topology.device_node().ok().flatten();
         if let Some(n) = node.or_else(one) {
             region
@@ -1233,8 +1300,8 @@ impl Agent {
             }
             HostKind::Pinned { piece } => (MemKind::Pinned, Some(piece)),
         };
-        let memory = Backing::Memory;
-        Ok(self.register_mem(kind, ptr as usize, bytes, piece, memory, None, owner))
+        let (memory, addr) = (Backing::Memory, ptr as usize);
+        Ok(self.register_mem(kind, addr, bytes, piece, memory, None, None, None, owner))
     }
 
     /// Registers `bytes` of pageable host memory at `ptr` that requests only read, kept
@@ -1251,8 +1318,8 @@ impl Agent {
         owner: Box<dyn std::any::Any + Send + Sync>,
     ) -> Region {
         let addr = ptr as usize;
-        let read_only = Backing::ReadOnly;
-        self.register_mem(MemKind::Host, addr, bytes, None, read_only, None, owner)
+        let (kind, read_only) = (MemKind::Host, Backing::ReadOnly);
+        self.register_mem(kind, addr, bytes, None, read_only, None, None, None, owner)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1264,6 +1331,8 @@ impl Agent {
         piece: Option<u64>,
         backing: Backing,
         bound: Option<String>,
+        allocated_by: Option<String>,
+        device: Option<u32>,
         owner: Box<dyn std::any::Any + Send + Sync>,
     ) -> Region {
         let id = self.0.next_id();
@@ -1273,9 +1342,11 @@ impl Agent {
             addr,
             len,
             piece,
+            device,
             node: OnceLock::new(),
             backing,
             bound,
+            allocated_by,
             registered: Mutex::default(),
             owner,
         });
@@ -1320,8 +1391,8 @@ impl Agent {
         } else {
             (file, 1)
         };
-        let file = Backing::File(FileMem { file, align });
-        Ok(self.register_mem(MemKind::File, 0, bytes, None, file, None, Box::new(())))
+        let (kind, file) = (MemKind::File, Backing::File(FileMem { file, align }));
+        Ok(self.register_mem(kind, 0, bytes, None, file, None, None, None, Box::new(())))
     }
 
     /// Registers the object at `url`: `gs://bucket/key` in GCS, or a path's file in its local
@@ -1349,7 +1420,8 @@ impl Agent {
             crc32c,
             generation,
         });
-        Ok(self.register_mem(MemKind::Object, 0, len, None, object, None, Box::new(())))
+        let kind = MemKind::Object;
+        Ok(self.register_mem(kind, 0, len, None, object, None, None, None, Box::new(())))
     }
 
     /// Registers `bytes`, owned by the region.
@@ -1765,9 +1837,9 @@ impl Inner {
     }
 
     /// A grant of one read of device memory `spans` over tcp: a task lands each span in a slot
-    /// of a ring of the agent's own on the span's device's node, the spans taking the slots in
-    /// order, as many at once as are free, and lends each slot to the data server under its
-    /// span's uuid once the span has landed; the slot goes back once its arm is consumed. A
+    /// of a ring of the agent's own for the span's device, on its node, the spans taking the
+    /// slots in order, as many at once as are free, and lends each slot to the data server under
+    /// its span's uuid once the span has landed; the slot goes back once its arm is consumed. A
     /// peer's read of an arm waits for its lending. The task ends with the grant's deadline or
     /// revoke, or a move's failure, which leaves the peer's read of the arms not lent to end at
     /// its own deadline.
@@ -1790,16 +1862,16 @@ impl Inner {
         }
         let slot = ring_slot(spans.iter().map(Span::len).max().unwrap_or(0));
         let backend = self.backend(Pair::Local(MemKind::Device, MemKind::Pinned))?;
-        // Each span through the ring on its device's node.
-        let mut rings: Vec<(Option<u32>, Arc<Ring>)> = Vec::new();
+        // Each span through the ring for its device, on its node.
+        let mut rings: Vec<(NodeDevice, Arc<Ring>)> = Vec::new();
         let mut parts: Vec<(Span, u64, Arc<Ring>)> = Vec::with_capacity(spans.len());
         for s in spans {
-            let node = s.mem.node();
-            let ring = match rings.iter().find(|(n, _)| *n == node) {
+            let at = (s.mem.node(), s.mem.device);
+            let ring = match rings.iter().find(|(k, _)| *k == at) {
                 Some((_, r)) => r.clone(),
                 None => {
-                    let r = self.ring(None, slot, node)?;
-                    rings.push((node, r.clone()));
+                    let r = self.ring(None, slot, at.0, at.1)?;
+                    rings.push((at, r.clone()));
                     r
                 }
             };
@@ -2198,6 +2270,13 @@ impl Inner {
             .ok_or_else(|| Error::Invalid(format!("no backend moves {pair:?}")))
     }
 
+    /// The backend that allocates the agent's pinned memory: the one that moves pinned memory
+    /// into device memory, if it allocates pinned memory ([`Backend::allocates`]).
+    fn allocator(&self) -> Option<Arc<dyn Backend>> {
+        let b = self.backend(Pair::Local(MemKind::Pinned, MemKind::Device));
+        b.ok().filter(|b| b.allocates())
+    }
+
     fn plan(self: &Arc<Self>, src: Side, dst: Side, opts: &ReqOpts) -> Result<Plan> {
         let verify = opts.verify;
         if !matches!(src, Side::Copies(_)) && (!opts.have.is_empty() || opts.source_stall.is_some())
@@ -2425,8 +2504,9 @@ impl Inner {
         checks
     }
 
-    /// How `moves` run: in one batch of the backend of their pair if one moves it, else through a
-    /// ring of pinned memory in two hops ([`Self::hops`]).
+    /// How `moves` run: in one batch of the backend of their pair if one moves it and reaches
+    /// their memory ([`reaches`]), else through a ring of pinned memory in two hops
+    /// ([`Self::hops`]).
     fn route(
         self: &Arc<Self>,
         moves: Vec<Move>,
@@ -2453,19 +2533,42 @@ impl Inner {
             Some(Move { dst, .. }) => Pair::Read(MemKind::Host, dst.kind()),
             None => Pair::Local(MemKind::Host, MemKind::Host),
         };
-        if self.backend(pair).is_ok() {
-            let mut m = self.moves(pair, moves, checks, opts.verify)?;
-            m.arm_checks = arms;
-            return Ok(Route::Direct(m));
-        }
+        let pair = match self.backend(pair) {
+            Ok(b) => {
+                let src_reached = moves.iter().all(|m| match &m.src {
+                    Source::Local(s) => reaches(&*b, &s.mem, m.dst.mem.device),
+                    Source::Remote { .. } => true,
+                });
+                let dst_reached = moves.iter().all(|m| {
+                    let device = match &m.src {
+                        Source::Local(s) => s.mem.device,
+                        Source::Remote { .. } => None,
+                    };
+                    reaches(&*b, &m.dst.mem, device)
+                });
+                if src_reached && dst_reached {
+                    let mut m = self.moves(pair, moves, checks, opts.verify)?;
+                    m.arm_checks = arms;
+                    return Ok(Route::Direct(m));
+                }
+                // Pinned memory that the backend does not reach for the move's device moves
+                // through a ring that it does, as host memory moves.
+                let host = |reached: bool, k: MemKind| if reached { k } else { MemKind::Host };
+                match pair {
+                    Pair::Local(s, d) => Pair::Local(host(src_reached, s), host(dst_reached, d)),
+                    Pair::Read(s, d) => Pair::Read(s, host(dst_reached, d)),
+                }
+            }
+            Err(_) => pair,
+        };
         self.hops(pair, moves, checks, arms, opts).map(Route::Hops)
     }
 
-    /// `moves` of `pair`, which no backend moves, planned through a ring of pinned memory: hop 1
-    /// moves each chunk into a slot of the ring, hop 2 on from the slot into its destination,
-    /// each hop one move. The moves are coalesced into runs ([`coalesced`]), and each run is cut
-    /// into chunks of `opts.chunk_bytes`, the last shorter: a chunk is one range of each side,
-    /// and holds the bytes of no more than one descriptor with a sum. A device checksum is
+    /// `moves` of `pair`, which no backend moves at once, planned through a ring of pinned
+    /// memory: hop 1 moves each chunk into a slot of the ring, hop 2 on from the slot into its
+    /// destination, each hop one move. The moves are coalesced into runs ([`coalesced`]), and each
+    /// run is cut into chunks of `opts.chunk_bytes`, the last shorter: a chunk is one range of each
+    /// side, and holds the bytes of no more than one descriptor with a sum. A device checksum is
     /// checked once its runs' chunks have all landed in device memory, as the sum of theirs; a
     /// CRC-32C once its runs have landed in host memory, or as the CRC of their chunks where
     /// they landed in their slots, in order.
@@ -2529,32 +2632,49 @@ impl Inner {
                 }
             }
         }
-        // A chunk's slot is on its device's node: the destination's, or the source's out of
-        // device memory; else, as a pool of the agent's own is.
-        let node = |m: &Move| match &m.src {
-            _ if to == MemKind::Device => m.dst.mem.node(),
-            Source::Local(s) if s.kind() == MemKind::Device => s.mem.node(),
-            _ => None,
+        // A chunk's slot is for its device, on the device's node: the destination's, or the
+        // source's out of device memory; else, as a pool of the agent's own is.
+        let device_at = |m: &Move| match &m.src {
+            _ if to == MemKind::Device => (m.dst.mem.node(), m.dst.mem.device),
+            Source::Local(s) if s.kind() == MemKind::Device => (s.mem.node(), s.mem.device),
+            _ => (None, None),
         };
         // A ring of the agent's own has slots of the longest chunk cut ([`ring_slot`]); a ring
         // named, of `chunk` bytes.
         let longest = (moves.iter()).map(|m| m.dst.len().min(chunk)).max();
         let slot = longest.map_or(chunk, |n| ring_slot(n).min(chunk));
-        let mut rings: Vec<(Option<u32>, Arc<Ring>)> = Vec::new();
+        let mut rings: Vec<Arc<Ring>> = Vec::new();
         if opts.ring.is_some() {
-            rings.push((None, self.ring(opts.ring, chunk, None)?));
+            let ring = self.ring(opts.ring, chunk, None, None)?;
+            for b in [&first, &second] {
+                let reached = |m: &Move| reaches(&**b, &ring.mem, device_at(m).1);
+                if !moves.iter().all(reached) {
+                    let (id, name) = (ring.mem.id, b.name());
+                    return Err(Error::Invalid(format!(
+                        "ring region {id} is pinned memory that backend {name} did not allocate \
+                         for the devices of the request"
+                    )));
+                }
+            }
+            rings.push(ring);
         }
         let (mut chunks, mut per_move) = (Vec::new(), Vec::new());
         for (k, m) in moves.iter().enumerate() {
-            let ring = match (opts.ring, node(m)) {
-                (Some(_), _) => 0,
-                (None, at) => match rings.iter().position(|(n, _)| *n == at) {
-                    Some(i) => i,
-                    None => {
-                        rings.push((at, self.ring(None, slot, at)?));
-                        rings.len() - 1
+            let ring = match opts.ring {
+                Some(_) => 0,
+                // The devices a ring serves share it: a ring of the agent's own memory serves
+                // every device of its node.
+                None => {
+                    let (node, device) = device_at(m);
+                    let ring = self.ring(None, slot, node, device)?;
+                    match rings.iter().position(|r| Arc::ptr_eq(r, &ring)) {
+                        Some(i) => i,
+                        None => {
+                            rings.push(ring);
+                            rings.len() - 1
+                        }
                     }
-                },
+                }
             };
             let len = m.dst.len();
             let cuts: Vec<u64> = (0..len).step_by(chunk as usize).collect();
@@ -2590,22 +2710,27 @@ impl Inner {
             slot_crc,
             per_move,
             held,
-            rings: rings.into_iter().map(|(_, r)| r).collect(),
+            rings,
             verify,
         })
     }
 
     /// The ring of `named`'s slots of `slot` bytes, the same while a request holds it; without a
-    /// name, the agent's own ring of such slots on `node`, made at its first use: as many as
-    /// [`RING_SLOTS_PER_DEVICE`] per TPU function on the node (on every node, for none) and
-    /// [`RING_LOOKAHEAD`], or as many as hold a memcpy part for each worker of a node if more.
-    /// With no node, the ring is placed as [`Agent::alloc_pinned`] places a pool, or bound to no
-    /// node where the TPU functions span nodes.
+    /// name, the agent's own ring of such slots on `node` for `device`, made at its first use.
+    /// Where the backend that allocates the agent's pinned memory ([`Self::allocator`]) does and
+    /// `device` is given, the ring is that backend's memory for the device, of
+    /// [`AgentConfig::ring_slots_per_device`] slots and [`RING_LOOKAHEAD`]; otherwise it is the
+    /// agent's own memory, of [`AgentConfig::ring_slots_per_device`] slots per TPU function on
+    /// the node (on every node, for none) and [`RING_LOOKAHEAD`]. The lookahead is more where a
+    /// memcpy part for each worker of a node takes more slots. With no node, the ring is placed
+    /// as [`Agent::alloc_pinned`] places a pool, or bound to no node where the TPU functions span
+    /// nodes.
     fn ring(
         self: &Arc<Self>,
         named: Option<RegionId>,
         slot: u64,
         node: Option<u32>,
+        device: Option<u32>,
     ) -> Result<Arc<Ring>> {
         if let Some(id) = named {
             let mut rings = self.named_rings.lock().unwrap();
@@ -2621,24 +2746,30 @@ impl Inner {
             return Ok(ring);
         }
         let node = node.or_else(|| self.topology.device_node().ok().flatten());
-        if let Some(r) = self.own_rings.lock().unwrap().get(&(node, slot)) {
+        let by = self.allocator().map(|b| b.name().to_string()).zip(device);
+        let devices = match by {
+            Some(_) => 1,
+            None => (self.topology.devices_by_node().into_iter())
+                .filter(|&(n, _)| node.is_none() || n == node)
+                .map(|(_, c)| c)
+                .sum::<usize>()
+                .max(1) as u64,
+        };
+        if let Some(r) = self.own_rings.lock().unwrap().get(&(node, slot, by)) {
             return Ok(r.clone());
         }
-        let devices = (self.topology.devices_by_node().into_iter())
-            .filter(|&(n, _)| node.is_none() || n == node)
-            .map(|(_, c)| c)
-            .sum::<usize>()
-            .max(1) as u64;
         // Enough chunks in their first hop at once for a memcpy part on each of a node's
         // workers: a chunk of a slot's bytes is cut into parts of at least the part floor.
         let parts_a_chunk = (slot / self.memcpy.part_bytes()).max(1);
         let lookahead = RING_LOOKAHEAD.max((self.workers.threads() as u64).div_ceil(parts_a_chunk));
-        let slots = devices * RING_SLOTS_PER_DEVICE + lookahead;
+        let slots = devices * self.ring_slots_per_device + lookahead;
         // Not under the lock: registering the ring's pool tells the backends of it.
-        let pool = Agent(self.clone()).pinned_on(slots * slot, slot, node)?;
+        let pool = Agent(self.clone()).pinned_on(slots * slot, slot, node, device)?;
         let ring = Ring::new(pool.0.mem.clone(), slot)?;
+        let mem = &pool.0.mem;
+        let key = (node, slot, mem.allocated_by.clone().zip(mem.device));
         let mut own = self.own_rings.lock().unwrap();
-        Ok(own.entry((node, slot)).or_insert(ring).clone())
+        Ok(own.entry(key).or_insert(ring).clone())
     }
 
     /// `moves` through the backend of `pair`, checked against `checks` once they have landed.
@@ -3050,6 +3181,15 @@ impl Inner {
         self.notifs.queue.lock().unwrap().push_back(n);
         self.notifs.pushed.notify_one();
     }
+}
+
+/// Whether `backend` moves `mem`'s memory with no ring between, in a move whose other side is of
+/// device `device`: all memory but pinned memory, and of pinned memory, any of a backend that
+/// allocates none, or what it allocated for that device.
+fn reaches(backend: &dyn Backend, mem: &RegionMem, device: Option<u32>) -> bool {
+    mem.kind != MemKind::Pinned
+        || !backend.allocates()
+        || (mem.allocated_by.as_deref() == Some(backend.name()) && mem.device == device)
 }
 
 /// Whether `backend` moves memory of `mem`'s kind, from or into it, and `mem` is bound to no other
@@ -4881,7 +5021,7 @@ mod tests {
     async fn withdraw_waits_for_a_read_in_the_process_copying_the_descriptor() {
         const K: usize = 4096;
         let src = listening("src");
-        let slot = src.alloc_pinned(K as u64, K as u64, None).unwrap();
+        let slot = src.alloc_pinned(K as u64, K as u64, None, None).unwrap();
         let want = pattern(K, 48);
         write_at(&slot, 0, &want);
         let held = holders(&slot);
@@ -4892,7 +5032,8 @@ mod tests {
         let dst = small("dst");
         let gated = Arc::new(Gated::new());
         dst.add_backend(gated.clone());
-        let hbm = dst.register_device(K as u64, None, Box::new(DeviceMem(Mutex::new(vec![0; K]))));
+        let mem = Box::new(DeviceMem(Mutex::new(vec![0; K])));
+        let hbm = dst.register_device(K as u64, 0, None, mem);
         let read = Side::Remote(peer_of(&dst, &src, false), grant.clone());
         let req = dst.request(read, Side::Local(hbm.descs()), ReqOpts::new(T));
         let posted = req.unwrap().post().unwrap();
@@ -5212,6 +5353,8 @@ mod tests {
         flow: watch::Sender<Flow>,
         /// The requests for bytes, or answers, held so far.
         held: Arc<AtomicUsize>,
+        /// The requests of no bytes forwarded to the server so far, as a wait for an arm is.
+        waits: Arc<AtomicUsize>,
     }
 
     impl Link {
@@ -5220,22 +5363,22 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (tx, rx) = watch::channel(flow);
-            let held: Arc<AtomicUsize> = Arc::default();
-            let h = held.clone();
+            let (held, waits): (Arc<AtomicUsize>, Arc<AtomicUsize>) = Default::default();
+            let (h, w) = (held.clone(), waits.clone());
             tokio::spawn(async move {
                 loop {
                     let down = tokio::select! {
                         a = listener.accept() => a.unwrap().0,
                         () = cut_off(rx.clone()) => return,
                     };
-                    let (mut flow, h) = (rx.clone(), h.clone());
+                    let (mut flow, h, w) = (rx.clone(), h.clone(), w.clone());
                     tokio::spawn(async move {
                         let Ok(up) = TcpStream::connect(server).await else {
                             return;
                         };
                         let cut = cut_off(flow.clone());
                         tokio::select! {
-                            _ = relay(down, up, &mut flow, &h) => {}
+                            _ = relay(down, up, &mut flow, &h, &w) => {}
                             () = cut => {}
                         }
                     });
@@ -5245,6 +5388,7 @@ mod tests {
                 addr,
                 flow: tx,
                 held,
+                waits,
             }
         }
 
@@ -5267,6 +5411,15 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
+
+        /// Returns once the link has forwarded `n` requests of no bytes.
+        async fn waiting(&self, n: usize) {
+            let t0 = Instant::now();
+            while self.waits.load(Ordering::Relaxed) < n {
+                assert!(t0.elapsed() < T, "{:?}", self.waits);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
     }
 
     /// Resolves once `flow` is cut.
@@ -5280,6 +5433,7 @@ mod tests {
         mut up: TcpStream,
         flow: &mut watch::Receiver<Flow>,
         held: &AtomicUsize,
+        waits: &AtomicUsize,
     ) -> std::io::Result<()> {
         let mut hello = [0u8; crate::tcp::HELLO_BYTES];
         down.read_exact(&mut hello).await?;
@@ -5326,6 +5480,9 @@ mod tests {
                 return Ok(());
             }
             up.write_all(&req).await?;
+            if len == 0 {
+                waits.fetch_add(1, Ordering::Relaxed);
+            }
             let mut status = [0u8; 1];
             up.read_exact(&mut status).await?;
             down.write_all(&status).await?;
@@ -5824,16 +5981,22 @@ mod tests {
         let (_rb, db) = copy_of(&b, &want, &want);
         let (la, lb) = (Late::new(&a, &da), Late::new(&b, &db));
         let into = dst.register_vec(vec![0; want.len()]);
-        // Peers of an agent from before the watch: their metadata says nothing of it.
-        let older = |at: &Agent| {
+        // Peers of an agent from before the watch: their metadata says nothing of it. Each is
+        // reached over a link, which counts the waits the read sends it.
+        let older = |at: &Agent, link: &Link| {
             let mut meta: serde_json::Value = serde_json::from_slice(&at.local_meta()).unwrap();
             meta.as_object_mut().unwrap().remove("arm_watch");
             let meta = serde_json::to_vec(&meta).unwrap();
             let mut peer = dst.load_remote(&meta).unwrap();
             peer.process = !process();
+            peer.data = Some(link.addr.to_string());
             peer
         };
-        let (pa, pb) = (older(&a), older(&b));
+        let (ka, kb) = (
+            Link::to(&a, Flow::Open).await,
+            Link::to(&b, Flow::Open).await,
+        );
+        let (pa, pb) = (older(&a, &ka), older(&b, &kb));
         assert!(!pa.arm_watch && !pb.arm_watch);
         let sources = vec![
             (pa.clone(), la.grant.clone()),
@@ -5842,10 +6005,14 @@ mod tests {
         let posted = copies_into(&dst, sources, &into, ReqOpts::new(T))
             .post()
             .unwrap();
-        for i in (0..COPIES).rev() {
+        // Each source is sent a wait for each of its descriptors, all ahead, before any is armed.
+        ka.waiting(COPIES).await;
+        kb.waiting(COPIES).await;
+        // Each source arms half of them, so that each answers the waits for its half, whose
+        // streams are kept, and the waits for the other half are dropped as the other lands them.
+        for i in 0..COPIES / 2 {
             la.arm(i);
-            lb.arm(COPIES - 1 - i);
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            lb.arm(COPIES / 2 + i);
         }
         let report = posted.done().await.unwrap();
         assert!(bytes_of(&into) == want);
@@ -6840,8 +7007,10 @@ mod tests {
         }
         let st = until(&posted, |st| st.landed.iter().filter(|&&l| l).count() >= 2).await;
         assert!(st.sources[0].descs >= 2, "{st:?}");
-        // The relay dies with half its copy lent; the other source serves the rest.
+        // The relay dies with half its copy lent; the other source serves the rest, armed once
+        // the relay has failed, so that the rest cannot land before the read sees it die.
         to_a.set(Flow::Cut);
+        until(&posted, |st| st.sources[0].failed.is_some()).await;
         late.arm_all();
         let report = posted.done().await.unwrap();
         assert!(bytes_of(&into) == want);
@@ -7247,7 +7416,7 @@ mod tests {
             Err(Error::Invalid(m)) if m.contains("does no direct I/O") => return,
             r => r.unwrap(),
         };
-        let pinned = a.alloc_pinned(n, 4 << 20, None).unwrap();
+        let pinned = a.alloc_pinned(n, 4 << 20, None, None).unwrap();
         let want = pattern(n as usize, 14);
         let src = a.register_vec(want.clone());
         let from = cut(&src, 4 << 20, true);
@@ -7691,7 +7860,9 @@ mod tests {
     async fn a_pinned_pool_is_placed_on_its_node_and_a_read_lands_in_it_piece_by_piece() {
         let (src, dst) = (small("src"), small("dst"));
         let node = dst.topology().nodes()[0].id;
-        let pinned = dst.alloc_pinned(8 << 20, 2 << 20, Some(node)).unwrap();
+        let pinned = dst
+            .alloc_pinned(8 << 20, 2 << 20, Some(node), None)
+            .unwrap();
         assert_eq!((pinned.kind(), pinned.len()), (MemKind::Pinned, 8 << 20));
         // Faulted in on its node before it was handed out.
         assert_eq!(pinned.numa_node(), Some(node));
@@ -7721,7 +7892,7 @@ mod tests {
         let n = 20 << 20;
         let want = pattern(n, 9);
         let src = a.register_vec(want.clone());
-        let pinned = a.alloc_pinned(n as u64, 4 << 20, None).unwrap();
+        let pinned = a.alloc_pinned(n as u64, 4 << 20, None, None).unwrap();
         // Adjacent descriptors, one run, checked by their CRCs.
         let local = |r: &Region, crcs| Side::Local(cut(r, 4 << 20, crcs));
         let req = a.request(local(&src, true), local(&pinned, false), ReqOpts::new(T));
@@ -7762,7 +7933,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn no_descriptor_crosses_a_pinned_piece() {
         let a = small("a");
-        let pinned = a.alloc_pinned(4 << 20, 1 << 20, None).unwrap();
+        let pinned = a.alloc_pinned(4 << 20, 1 << 20, None, None).unwrap();
         let expose = |d: Desc| a.expose(&DescList(vec![d]), ExposeOpts::read(T));
         expose(pinned.desc(1 << 20, 1 << 20)).unwrap();
         let e = expose(pinned.desc((1 << 20) - 1, 2)).err().unwrap();
@@ -7785,7 +7956,7 @@ mod tests {
         assert!(matches!(e, Err(Error::Invalid(_))));
         drop(foreign);
         // Sizes a pool cannot serve.
-        let e = a.alloc_pinned(3 << 20, 2 << 20, None).err().unwrap();
+        let e = a.alloc_pinned(3 << 20, 2 << 20, None, None).err().unwrap();
         assert!(matches!(e, Error::Invalid(_)), "{e:?}");
     }
 
@@ -7869,7 +8040,8 @@ mod tests {
 
     /// Moves between pinned memory and [`DeviceMem`], summing what lands in it as the device
     /// checksum of its uint32 words, and records the regions it is told of and the moves it
-    /// makes.
+    /// makes. One made `allocating` allocates the agent's pinned memory for each device, and
+    /// records each allocation.
     #[derive(Default)]
     struct FakeDevice {
         told: Mutex<Vec<(&'static str, u64, MemKind)>>,
@@ -7877,6 +8049,12 @@ mod tests {
         unsummed: AtomicBool,
         /// Each move's source and destination region, in the order made.
         moved: Mutex<Vec<(u64, u64)>>,
+        /// The address and bytes of each move's pinned side and the device of its device side,
+        /// in the order made.
+        pinned: Mutex<Vec<(usize, u64, Option<u32>)>>,
+        allocating: bool,
+        /// The address and bytes of each allocation of pinned memory, and the device it is for.
+        allocated: Mutex<Vec<(usize, u64, Option<u32>)>>,
     }
 
     const DEVICE_PAIRS: [Pair; 2] = [
@@ -7893,8 +8071,23 @@ mod tests {
             &DEVICE_PAIRS
         }
 
+        fn allocates(&self) -> bool {
+            self.allocating
+        }
+
+        fn alloc_pinned(
+            &self,
+            bytes: u64,
+            node: Option<u32>,
+            device: u32,
+        ) -> Result<(usize, Box<dyn std::any::Any + Send + Sync>)> {
+            let pool = Pool::new(bytes as usize, bytes as usize, node)?;
+            let allocation = (pool.addr(), bytes, Some(device));
+            self.allocated.lock().unwrap().push(allocation);
+            Ok((pool.addr(), Box::new(pool)))
+        }
+
         fn register(&self, r: &RegionInfo, _owner: &(dyn std::any::Any + Send + Sync)) {
-            assert_eq!(r.pool, r.kind == MemKind::Pinned, "{r:?}");
             self.told.lock().unwrap().push(("register", r.id, r.kind));
         }
 
@@ -7908,6 +8101,13 @@ mod tests {
                     unreachable!()
                 };
                 (self.moved.lock().unwrap()).push((src.region(), m.dst.region()));
+                let (pinned, device) = if src.kind() == MemKind::Pinned {
+                    (src, &m.dst)
+                } else {
+                    (&m.dst, src)
+                };
+                let moved = (pinned.ptr() as usize, pinned.len(), device.device());
+                self.pinned.lock().unwrap().push(moved);
                 let at = |s: &Span| s.offset() as usize..(s.offset() + s.len()) as usize;
                 if let Some(device) = device_mem(&m.dst) {
                     // SAFETY: the move's source, which nothing writes meanwhile.
@@ -7935,14 +8135,15 @@ mod tests {
     async fn device_memory_moves_through_its_backend_checked_by_the_sums_it_takes_where_bytes_land()
     {
         let a = small("a");
-        let before = a.alloc_pinned(1 << 20, 1 << 20, None).unwrap();
+        let before = a.alloc_pinned(1 << 20, 1 << 20, None, None).unwrap();
         let device = Arc::new(FakeDevice::default());
         a.add_backend(device.clone());
         let n = 64 << 10;
-        let hbm = a.register_device(n as u64, None, Box::new(DeviceMem(Mutex::new(vec![0; n]))));
+        let mem = Box::new(DeviceMem(Mutex::new(vec![0; n])));
+        let hbm = a.register_device(n as u64, 0, None, mem);
         assert_eq!(hbm.kind(), MemKind::Device);
         let want = pattern(n, 14);
-        let pinned = a.alloc_pinned(n as u64, n as u64, None).unwrap();
+        let pinned = a.alloc_pinned(n as u64, n as u64, None, None).unwrap();
         // SAFETY: the pool's memory, which no request uses yet.
         unsafe { std::slice::from_raw_parts_mut(pinned.0.mem.addr as *mut u8, n) }
             .copy_from_slice(&want);
@@ -7963,7 +8164,7 @@ mod tests {
         };
         up(summed()).unwrap().post().unwrap().done().await.unwrap();
         // Back down into another pool.
-        let down = a.alloc_pinned(n as u64, n as u64, None).unwrap();
+        let down = a.alloc_pinned(n as u64, n as u64, None, None).unwrap();
         let req = a.request(
             Side::Local(hbm.descs()),
             Side::Local(down.descs()),
@@ -8038,12 +8239,124 @@ mod tests {
         assert_eq!(gone, deregistered);
     }
 
+    /// The backends of a request's hops, in order.
+    fn hop_backends(report: &Report) -> Vec<String> {
+        report.hops.iter().map(|h| h.backend.clone()).collect()
+    }
+
+    /// Whether `nbytes` at `at`, moved to or from device `device`, lie in one of `ranges`, each an
+    /// address, its bytes and the device it was allocated for.
+    fn within(ranges: &[(usize, u64, Option<u32>)], moved: (usize, u64, Option<u32>)) -> bool {
+        let (at, nbytes, device) = moved;
+        let end = at + nbytes as usize;
+        let holds = |&(a, n, d): &(usize, u64, Option<u32>)| {
+            a <= at && end <= a + n as usize && d == device
+        };
+        ranges.iter().any(holds)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pinned_memory_a_backend_did_not_allocate_for_a_device_moves_through_one_it_did() {
+        let a = small("a");
+        let n = 1 << 16;
+        let early = a.alloc_pinned(n as u64, n as u64, None, None).unwrap();
+        let device = Arc::new(FakeDevice {
+            allocating: true,
+            ..FakeDevice::default()
+        });
+        a.add_backend(device.clone());
+        // From the backend's adding, a pool for a device is the backend's memory for it, and a
+        // pool for none the agent's own.
+        let pool = a.alloc_pinned(n as u64, n as u64, None, Some(0)).unwrap();
+        let own = a.alloc_pinned(n as u64, n as u64, None, None).unwrap();
+        assert_eq!(
+            *device.allocated.lock().unwrap(),
+            [(pool.0.mem.addr, n as u64, Some(0))]
+        );
+        let mut buf = vec![0u8; n];
+        let piece = HostKind::Pinned { piece: n as u64 };
+        // SAFETY: `buf` outlives the region, which only this test's requests use.
+        let foreign = unsafe { a.register_host(buf.as_mut_ptr(), n as u64, piece, Box::new(())) };
+        let foreign = foreign.unwrap();
+        let mem = || Box::new(DeviceMem(Mutex::new(vec![0; n])));
+        let hbm = [
+            a.register_device(n as u64, 0, None, mem()),
+            a.register_device(n as u64, 1, None, mem()),
+        ];
+        let zeros = vec![0; n];
+        // Each case's device, and whether it moves through a ring: all but the pool to and from
+        // the device it was allocated for.
+        let cases = [
+            (&pool, 0, false),
+            (&pool, 1, true),
+            (&own, 0, true),
+            (&early, 0, true),
+            (&foreign, 0, true),
+        ];
+        for (i, (pinned, d, ring)) in cases.into_iter().enumerate() {
+            let hbm = &hbm[d];
+            let want = pattern(n, 40 + i as u64);
+            write_at(pinned, 0, &want);
+            let up = a.request(
+                Side::Local(pinned.descs()),
+                Side::Local(device_summed(hbm.descs(), &want)),
+                chunked(T, 1 << 14),
+            );
+            let report = up.unwrap().post().unwrap().done().await.unwrap();
+            let hops = if ring {
+                vec!["memcpy", "fake-device"]
+            } else {
+                vec!["fake-device"]
+            };
+            assert_eq!(hop_backends(&report), hops, "{i}");
+            assert!(device_bytes(hbm) == want, "{i}");
+            write_at(pinned, 0, &zeros);
+            let down = a.request(
+                Side::Local(hbm.descs()),
+                Side::Local(pinned.descs()),
+                chunked(T, 1 << 14),
+            );
+            let report = down.unwrap().post().unwrap().done().await.unwrap();
+            let hops: Vec<&str> = hops.into_iter().rev().collect();
+            assert_eq!(hop_backends(&report), hops, "{i}");
+            assert!(bytes_of(pinned) == want, "{i}");
+        }
+        // Every move of a device touched memory the backend allocated for that device: the pool,
+        // or the device's one ring.
+        let allocated = device.allocated.lock().unwrap().clone();
+        let pinned = device.pinned.lock().unwrap().clone();
+        assert!(
+            !pinned.is_empty() && pinned.iter().all(|&s| within(&allocated, s)),
+            "{pinned:?} {allocated:?}"
+        );
+        let rings: Vec<Option<u32>> = allocated[1..].iter().map(|&(_, _, d)| d).collect();
+        assert_eq!(rings, [Some(1), Some(0)]);
+        // A ring named for a device's moves is memory the backend allocated for that device.
+        let named = |ring: &Region, d: usize| {
+            let mut opts = chunked(T, 1 << 14);
+            opts.ring = Some(ring.id());
+            let to = Side::Local(hbm[d].descs());
+            a.request(Side::Local(foreign.descs()), to, opts)
+        };
+        for (ring, d) in [(&early, 0), (&own, 0), (&pool, 1)] {
+            let got = named(ring, d).err();
+            assert!(
+                matches!(&got, Some(Error::Invalid(m)) if m.contains("ring")),
+                "{got:?}"
+            );
+        }
+        let req = named(&pool, 0).unwrap();
+        req.post().unwrap().done().await.unwrap();
+        drop((req, foreign));
+    }
+
     /// An agent of `name` listening on localhost, with a [`FakeDevice`] backend, and a device
     /// region of `n` bytes of zeros.
     fn with_device(name: &str, n: usize) -> (Agent, Region) {
         let a = small(name);
         a.add_backend(Arc::new(FakeDevice::default()));
-        let hbm = a.register_device(n as u64, None, Box::new(DeviceMem(Mutex::new(vec![0; n]))));
+        let mem = Box::new(DeviceMem(Mutex::new(vec![0; n])));
+        let hbm = a.register_device(n as u64, 0, None, mem);
         (a, hbm)
     }
 
@@ -8197,7 +8510,7 @@ mod tests {
         assert!(hop.seconds > 0.0 && report.ring_wait_s == 0.0, "{report:?}");
         // Four chunks through a ring of one slot: a batch of each hop a chunk, and every chunk
         // after the first waits for the slot.
-        let ring = a.alloc_pinned(1 << 16, 1 << 16, None).unwrap();
+        let ring = a.alloc_pinned(1 << 16, 1 << 16, None, None).unwrap();
         let mut opts = chunked(T, 1 << 16);
         opts.ring = Some(ring.id());
         let req = a.request(Side::Local(src.descs()), Side::Local(hbm.descs()), opts);
@@ -8229,7 +8542,7 @@ mod tests {
         let (a, hbm) = with_device("a", n);
         let want = pattern(n, 18);
         let src = a.register_vec(want.clone());
-        let ring = a.alloc_pinned(1 << 16, 1 << 16, None).unwrap();
+        let ring = a.alloc_pinned(1 << 16, 1 << 16, None, None).unwrap();
         let mut opts = chunked(T, 1 << 16);
         opts.ring = Some(ring.id());
         let req = a.request(Side::Local(src.descs()), Side::Local(hbm.descs()), opts);
@@ -8485,7 +8798,7 @@ mod tests {
         let (local, remote) = (crc_at_land("local", false), listening("remote"));
         local.add_backend(Arc::new(FakeDevice::default()));
         let device = Box::new(DeviceMem(Mutex::new(vec![0; n])));
-        let hbm = local.register_device(n as u64, None, device);
+        let hbm = local.register_device(n as u64, 0, None, device);
         let want = pattern(n, 75);
         let from = remote.register_vec(want.clone());
         let peer = peer_of(&local, &remote, true);
@@ -8566,21 +8879,21 @@ mod tests {
         let sys = tempfile::tempdir().unwrap();
         crate::topology::fake::v5p(sys.path());
         let a = on_host("a", sys.path());
-        let e = a.alloc_pinned(1 << 20, 1 << 20, None).err().unwrap();
+        let e = a.alloc_pinned(1 << 20, 1 << 20, None, None).err().unwrap();
         assert!(
             matches!(&e, Error::Invalid(m) if m.contains("2 on node 0, 2 on node 1")),
             "{e:?}"
         );
         // A node named is the pool's.
-        let p = a.alloc_pinned(1 << 20, 1 << 20, Some(0)).unwrap();
+        let p = a.alloc_pinned(1 << 20, 1 << 20, Some(0), None).unwrap();
         assert_eq!(p.0.mem.node.get(), Some(&0));
         // A device region is on the node it is registered on, else on none known.
         let owner = || Box::new(DeviceMem(Mutex::new(vec![0; 4096])));
         assert_eq!(
-            a.register_device(4096, Some(1), owner()).numa_node(),
+            a.register_device(4096, 0, Some(1), owner()).numa_node(),
             Some(1)
         );
-        assert_eq!(a.register_device(4096, None, owner()).numa_node(), None);
+        assert_eq!(a.register_device(4096, 1, None, owner()).numa_node(), None);
         // Where every TPU is on one node, a pool and a device region are on it by default.
         let one = tempfile::tempdir().unwrap();
         this_hosts_nodes(one.path());
@@ -8588,46 +8901,10 @@ mod tests {
         crate::topology::fake::tpu(one.path(), "0000:00:03.0", node);
         crate::topology::fake::tpu(one.path(), "0000:00:04.0", node);
         let a = on_host("a", one.path());
-        let p = a.alloc_pinned(1 << 20, 1 << 20, None).unwrap();
+        let p = a.alloc_pinned(1 << 20, 1 << 20, None, None).unwrap();
         assert_eq!(p.0.mem.node.get(), Some(&(node as u32)));
-        let d = a.register_device(4096, None, owner());
+        let d = a.register_device(4096, 0, None, owner());
         assert_eq!(d.numa_node(), Some(node as u32));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn device_pools_are_one_per_tpu_node_of_its_devices_bytes() {
-        let sys = tempfile::tempdir().unwrap();
-        this_hosts_nodes(sys.path());
-        let nodes: Vec<u32> = Topology::read().nodes().iter().map(|n| n.id).collect();
-        // 2 TPUs on each of this host's nodes (2 of each on v5p), and one reporting no node.
-        for (i, n) in nodes.iter().enumerate() {
-            for k in 0..2 {
-                let pci = format!("0000:{i:02x}:{k:02x}.0");
-                crate::topology::fake::tpu(sys.path(), &pci, *n as i32);
-            }
-        }
-        crate::topology::fake::tpu(sys.path(), "0000:ff:00.0", -1);
-        let a = on_host("a", sys.path());
-        let per = 3 << 20;
-        let pools = a.alloc_device_pools(per, 1 << 20).unwrap();
-        let got: Vec<(Option<u32>, u64, Option<u32>)> = (pools.iter())
-            .map(|(n, r)| (*n, r.len(), r.0.mem.node.get().copied()))
-            .collect();
-        let mut want: Vec<(Option<u32>, u64, Option<u32>)> =
-            nodes.iter().map(|&n| (Some(n), 2 * per, Some(n))).collect();
-        want.push((None, per, None));
-        assert_eq!(got, want);
-        for (n, r) in &pools {
-            assert_eq!(r.kind(), MemKind::Pinned);
-            if n.is_some() {
-                assert_eq!(r.numa_node(), *n, "faulted in on its node");
-            }
-        }
-        // None on a host without TPU functions.
-        let bare = tempfile::tempdir().unwrap();
-        this_hosts_nodes(bare.path());
-        let a = on_host("a", bare.path());
-        assert!(a.alloc_device_pools(per, 1 << 20).unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8641,8 +8918,8 @@ mod tests {
         let n = 4 << 16;
         let owner = || Box::new(DeviceMem(Mutex::new(vec![0; n])));
         let (on, unknown) = (
-            a.register_device(n as u64, Some(node), owner()),
-            a.register_device(n as u64, None, owner()),
+            a.register_device(n as u64, 0, Some(node), owner()),
+            a.register_device(n as u64, 1, None, owner()),
         );
         let want = pattern(2 * n, 21);
         let src = a.register_vec(want.clone());
@@ -8658,7 +8935,7 @@ mod tests {
         // without TPU functions, bound to none.
         let rings: HashMap<Option<u32>, (u64, Option<u32>)> = (a.0.own_rings.lock().unwrap())
             .iter()
-            .map(|(&(n, _), r)| (n, (r.mem.id, r.mem.node.get().copied())))
+            .map(|(&(n, _, _), r)| (n, (r.mem.id, r.mem.node.get().copied())))
             .collect();
         assert_eq!(a.topology().device_node().unwrap(), None);
         assert_eq!(rings.len(), 2, "{rings:?}");
@@ -8711,8 +8988,8 @@ mod tests {
         let n = (2 << 16) + (1 << 14);
         let owner = || Box::new(DeviceMem(Mutex::new(vec![0; n])));
         let (r0, r1) = (
-            a.register_device(n as u64, None, owner()),
-            a.register_device(n as u64, None, owner()),
+            a.register_device(n as u64, 0, None, owner()),
+            a.register_device(n as u64, 1, None, owner()),
         );
         let want = pattern(2 * n, 22);
         let src = a.register_vec(want.clone());
@@ -8782,6 +9059,7 @@ mod tests {
             let n = 1 << 18;
             let r = a.register_device(
                 n,
+                0,
                 None,
                 Box::new(DeviceMem(Mutex::new(vec![0; n as usize]))),
             );
@@ -8899,7 +9177,8 @@ mod tests {
             );
         }
         // Runs of two device regions still take their slots a region in turn.
-        let other = a.register_device(n as u64, None, Box::new(DeviceMem(Mutex::new(vec![0; n]))));
+        let mem = Box::new(DeviceMem(Mutex::new(vec![0; n])));
+        let other = a.register_device(n as u64, 0, None, mem);
         let wide = a.register_vec(pattern(2 * n, 24));
         let req = go(
             cut(&wide, k, false),
@@ -8930,7 +9209,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn spans_of_pinned_memory_follow_on_within_a_piece_only() {
         let a = small("a");
-        let pinned = a.alloc_pinned(4 << 12, 2 << 12, None).unwrap();
+        let pinned = a.alloc_pinned(4 << 12, 2 << 12, None, None).unwrap();
         let host = a.register_vec(vec![0; 4 << 12]);
         let span = |r: &Region, page: u64| Span {
             mem: r.0.mem.clone(),
@@ -9012,6 +9291,7 @@ mod tests {
         let theirs = pattern(n, 23);
         let far = remote.register_device(
             n as u64,
+            0,
             None,
             Box::new(DeviceMem(Mutex::new(theirs.clone()))),
         );
@@ -9130,7 +9410,7 @@ mod tests {
         let want = pattern(n as usize, 30);
         let src = a.register_vec(want.clone());
         let pinned = a
-            .alloc_pinned(n.div_ceil(PIECE) * PIECE, PIECE, None)
+            .alloc_pinned(n.div_ceil(PIECE) * PIECE, PIECE, None, None)
             .unwrap();
         // Cut as shards into pinned memory cut as its pieces, both sides' CRCs checked.
         let from = crcs_of(descs_of(&src, 0, &as_shards(n)), &want, 0);
@@ -9183,6 +9463,7 @@ mod tests {
         let (a, h0) = with_device("a", SHARD as usize);
         let h1 = a.register_device(
             SHARD,
+            0,
             None,
             Box::new(DeviceMem(Mutex::new(vec![0; SHARD as usize]))),
         );
@@ -9190,7 +9471,7 @@ mod tests {
         let want = pattern(n as usize, 31);
         let (first, second) = want.split_at(SHARD as usize);
         let pool = a
-            .alloc_pinned(n.div_ceil(PIECE) * PIECE, PIECE, None)
+            .alloc_pinned(n.div_ceil(PIECE) * PIECE, PIECE, None, None)
             .unwrap();
         // SAFETY: the pool's memory, which no request uses yet.
         unsafe { std::slice::from_raw_parts_mut(pool.0.mem.addr as *mut u8, n as usize) }
@@ -9212,7 +9493,7 @@ mod tests {
         assert!(device_bytes(&h0) == first && device_bytes(&h1) == second);
         // Back down into another pool, cut as its pieces.
         let down = a
-            .alloc_pinned(n.div_ceil(PIECE) * PIECE, PIECE, None)
+            .alloc_pinned(n.div_ceil(PIECE) * PIECE, PIECE, None, None)
             .unwrap();
         let req = a.request(
             Side::Local(shards()),
@@ -9469,7 +9750,7 @@ mod tests {
 
     fn device_region(agent: &Agent, bytes: &[u8]) -> Region {
         let mem = Box::new(DeviceMem(Mutex::new(bytes.to_vec())));
-        agent.register_device_for(DCN, bytes.len() as u64, None, mem)
+        agent.register_device_for(DCN, bytes.len() as u64, 0, None, mem)
     }
 
     fn device_bytes_of(region: &Region) -> Vec<u8> {
@@ -9565,13 +9846,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_lent_descriptor_withdrawn_or_of_a_revoked_grant_is_taken_back_from_its_backend() {
-        let src = small("src");
+        // LENT holds the lends of every test running at once, by address: an agent of a name no
+        // other test's has counts only its own.
+        let src = small("taken-back");
         with_dcn(&src);
         let n = 4096;
         let from = device_region(&src, &pattern(n, 44));
         let grant = src.expose_pending(&[(n as u64, None)], via_dcn(T)).unwrap();
         src.land(&grant, 0, &from.desc(0, n as u64)).unwrap();
-        let address = format!("{DCN}://src");
+        let address = format!("{DCN}://taken-back");
         assert_eq!(lent_at(&address).len(), 1);
         src.withdraw(&grant, &[0]).await.unwrap();
         assert!(lent_at(&address).is_empty());
@@ -9632,7 +9915,7 @@ mod tests {
         // A region bound to a backend is moved by no other.
         let hbm = Arc::new(FakeDevice::default());
         dst.add_backend(hbm);
-        let pinned = dst.alloc_pinned(n, n, None).unwrap();
+        let pinned = dst.alloc_pinned(n, n, None, None).unwrap();
         let got = dst.request(
             Side::Local(pinned.descs()),
             Side::Local(into.descs()),

@@ -1,10 +1,13 @@
 """The tracked code uses only its dependencies' public APIs and the public package indexes: no
-private module or name of jax, jaxlib or XLA, no monkey-patch of them, no import of a package that
-is neither the standard library's, tpu-xfer's own nor locked from PyPI, no read of the environment
-in the libraries, no PJRT or libtpu symbol in the Rust crate, and locks that resolve only from PyPI
-and crates.io. Each check also runs on planted samples, so that a check that stops matching
-fails. The benches, design notes and release checks are in internal/, which leaves the release, so
-they are not checked."""
+private module or name of jax or XLA, no import of jaxlib (jax's API policy calls every import
+path of jaxlib private), no use of jaxlib's bindings of PJRT's DMA mapping, no monkey-patch of
+jax, no import of a package that is neither the standard library's, tpu-xfer's own nor locked
+from PyPI, no read of the environment in the libraries, no PJRT or libtpu symbol in the Rust
+crate, and locks that resolve only from PyPI and crates.io. The one exception is the experimental
+backend's module, which alone may use `jax.experimental.transfer`, an undocumented jax module, and
+its connections' private poisoning. Each check also runs on planted samples, so that a check that
+stops matching fails. The benches, design notes and release checks are in internal/, which leaves
+the release, so they are not checked."""
 
 import ast
 import importlib.metadata
@@ -21,10 +24,23 @@ NOT_SHIPPED = re.compile(r"^internal/")
 LIBRARIES = re.compile(r"^(python/tpu_xfer|packages/[^/]+/src)/")
 OWN = {"tpu_xfer", "tpu_xfer_jax"}
 JAX = {"jax", "jaxlib"}
-# Modules of jax and jaxlib that are private wherever they appear, beside every `_` name.
+# Modules of jax that are private wherever they appear, beside every `_` name; every module of
+# jaxlib is.
 PRIVATE_PARTS = {"lib", "xla_bridge", "xla_client", "xla_extension"}
 # Public-looking modules no jax document describes.
 UNDOCUMENTED = ("jax.experimental.transfer",)
+# jaxlib's bindings of PJRT's DMA mapping of host memory (`Client.dma_map`), which no jax
+# document describes: no attribute of these names is used, of whatever object.
+PRIVATE_BINDINGS = {"dma_map", "dma_unmap"}
+# Private methods of an undocumented module's objects, flagged wherever they are called, and the
+# module of each: jaxlib's transfer connection's poisoning.
+UNDOCUMENTED_PRIVATE = {"_poison_connection": "jax.experimental.transfer"}
+# The one tracked file that may use an undocumented module, and the module: the experimental
+# backend, which no import of the package imports and no agent has unless its caller adds it.
+# An allowance lifts its undocumented module's rules alone, not jaxlib's or its bindings'.
+EXPERIMENTAL = {
+    "packages/tpu-xfer-jax/src/tpu_xfer_jax/experimental.py": ("jax.experimental.transfer",),
+}
 # Attributes that give a jax or jaxlib object: a `_` name of what they give is private too.
 JAX_OBJECTS = {"addressable_shards", "client", "data", "device", "devices", "format", "sharding"}
 RUST = re.compile(r"\bdlopen\b|\bdlsym\b|\bPJRT_[A-Za-z]|libtpu\.so")
@@ -38,11 +54,15 @@ def _private_name(part: str) -> bool:
     return part.startswith("_") and not (part.startswith("__") and part.endswith("__"))
 
 
-def _private_module(name: str) -> bool:
+def _private_module(name: str, allowed: tuple = ()) -> bool:
+    """Whether `name` is of jaxlib, of a private module or name of jax, or of an undocumented
+    module but those of `allowed`."""
     parts = name.split(".")
-    return parts[0] in JAX and (
+    if parts[0] == "jaxlib":
+        return True
+    return parts[0] == "jax" and (
         any(_private_name(p) or p in PRIVATE_PARTS for p in parts[1:])
-        or any(name == u or name.startswith(u + ".") for u in UNDOCUMENTED)
+        or any(name == u or name.startswith(u + ".") for u in UNDOCUMENTED if u not in allowed)
     )
 
 
@@ -60,10 +80,11 @@ def _chain(node: ast.expr) -> tuple[ast.expr, list[str], bool]:
             return node, names[::-1], plain
 
 
-def python_findings(source: str, importable: set[str], library: bool) -> list[str]:
+def python_findings(source: str, importable: set[str], library: bool,
+                    allowed: tuple = ()) -> list[str]:  # fmt: skip
     """What `source` does that the release rule forbids, a line each: `importable` is the
     top-level modules it may import beside the standard library's and tpu-xfer's own; a
-    `library` reads no environment."""
+    `library` reads no environment; `allowed` is the undocumented modules it may use."""
     found, bound = [], {}
 
     def hit(node: ast.AST, what: str) -> None:
@@ -73,7 +94,7 @@ def python_findings(source: str, importable: set[str], library: bool) -> list[st
         top = module.split(".")[0]
         if top not in sys.stdlib_module_names and top not in OWN and top not in importable:
             hit(node, f"import of {module}, neither the standard library's, own nor locked")
-        if _private_module(module):
+        if _private_module(module, allowed):
             hit(node, f"import of private {module}")
 
     def jax_root(node: ast.expr) -> str | None:
@@ -93,21 +114,28 @@ def python_findings(source: str, importable: set[str], library: bool) -> list[st
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             imported(node, node.module)
             for a in node.names:
-                if _private_module(f"{node.module}.{a.name}"):
+                if _private_module(f"{node.module}.{a.name}", allowed):
                     hit(node, f"import of private {node.module}.{a.name}")
                 bound[a.asname or a.name] = f"{node.module}.{a.name}"
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
             full = jax_root(node)
             _, names, _ = _chain(node)
-            if full is not None and (_private_module(full) or any(map(_private_name, names))):
+            if full is not None and (
+                _private_module(full, allowed) or any(map(_private_name, names))
+            ):
                 hit(node, f"private jax name {ast.unparse(node)}")
+            of = UNDOCUMENTED_PRIVATE.get(node.attr)
+            if of is not None and of not in allowed:
+                hit(node, f"private name of a {of} object {ast.unparse(node)}")
             given = node.value
             while isinstance(given, ast.Call | ast.Subscript):
                 given = given.func if isinstance(given, ast.Call) else given.value
             if (_private_name(node.attr) and isinstance(given, ast.Attribute)
                     and given.attr in JAX_OBJECTS):  # fmt: skip
                 hit(node, f"private name of a jax object {ast.unparse(node)}")
+            if node.attr in PRIVATE_BINDINGS:
+                hit(node, f"jaxlib's private binding {ast.unparse(node)}")
         if isinstance(node, ast.Assign | ast.AugAssign | ast.AnnAssign | ast.Delete):
             targets = node.targets if isinstance(node, ast.Assign | ast.Delete) else [node.target]
             for t in targets:
@@ -121,6 +149,10 @@ def python_findings(source: str, importable: set[str], library: bool) -> list[st
                 or (isinstance(first, ast.Constant) and str(first.value).split(".")[0] in JAX)
             ):
                 hit(node, f"monkey-patch of jax: {ast.unparse(node)}")
+            named = node.args[1] if len(node.args) > 1 else None
+            if (name in ("getattr", "hasattr") and isinstance(named, ast.Constant)
+                    and named.value in PRIVATE_BINDINGS):  # fmt: skip
+                hit(node, f"jaxlib's private binding {ast.unparse(node)}")
         if (library and isinstance(node, ast.Attribute) and node.attr in ("environ", "getenv")
                 and isinstance(node.value, ast.Name) and bound.get(node.value.id) == "os"):  # fmt: skip
             hit(node, f"read of the environment in a library: {ast.unparse(node)}")
@@ -186,13 +218,31 @@ def test_the_tracked_code_uses_only_public_apis():
     for name in _tracked():
         text = (REPO / name).read_text(errors="replace")
         if name.endswith(".py"):
-            found = python_findings(text, importable, bool(LIBRARIES.match(name)))
+            allowed = EXPERIMENTAL.get(name, ())
+            found = python_findings(text, importable, bool(LIBRARIES.match(name)), allowed)
         elif name.endswith(".rs"):
             found = rust_findings(text, name.startswith("src/"))
         else:
             continue
         hits += [f"{name}:{f}" for f in found]
     assert hits == [], "\n".join(hits)
+
+
+def test_an_undocumented_module_is_used_only_where_it_is_allowed():
+    """Checked with no allowance, the tracked files that use an undocumented module are those of
+    `EXPERIMENTAL` alone, each the modules it is allowed: an allowance is its own file's, and no
+    stale one is kept."""
+    importable = _locked_imports(tomllib.loads((REPO / "uv.lock").read_text()))
+    users = {}
+    for name in _tracked():
+        if not name.endswith(".py"):
+            continue
+        found = python_findings((REPO / name).read_text(errors="replace"), importable,
+                                bool(LIBRARIES.match(name)))  # fmt: skip
+        used = tuple(u for u in UNDOCUMENTED if any(u in f for f in found))
+        if used:
+            users[name] = used
+    assert users == EXPERIMENTAL
 
 
 def test_the_locks_resolve_only_from_pypi_and_crates_io():
@@ -207,15 +257,22 @@ PLANTED_PYTHON = [
     "import jax._src.dlpack",
     "import jaxlib.xla_extension as xe",
     "from jaxlib import xla_client",
+    "import jaxlib",
+    "from jaxlib import version",
+    "import jaxlib.version as v",
     "from jax import lib",
     "from jax.experimental import transfer",
     "from jax.experimental.transfer import start_transfer_server",
+    "def f(conn):\n    conn._poison_connection()",
     "import jax\njax._src.config.update('x', 1)",
     "import jax.numpy as jnp\njnp._private()",
     "import jax\njax.devices()[0]._raw_platform",
     "def f(x):\n    return x.client._raw_platform",
     "def f(x):\n    return x.sharding._device",
     "def f(x):\n    return x.addressable_shards[0].data._value",
+    "def f(x):\n    x.client.dma_map(0, 4096)",
+    "def f(client):\n    client.dma_unmap(0)",
+    "def f(device):\n    return getattr(device.client, 'dma_map')",
     "import jax\njax.device_put = None",
     "import jax\nsetattr(jax, 'device_put', None)",
     "def f(monkeypatch):\n    monkeypatch.setattr('jax.device_put', None)",
@@ -237,7 +294,6 @@ from jax.sharding import SingleDeviceSharding
 
 def f(x, hbm, monkeypatch):
     jax.device_put(np.zeros(4), SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host"))
-    x.client.dma_map(0, 4096)
     x.__dlpack__()
     hbm._jobs.put(None)
     native._ChunkServer("127.0.0.1:0")
@@ -260,6 +316,19 @@ def test_the_checks_catch_each_planted_sample_and_pass_clean_code():
         assert python_findings(sample, importable, library=False) == [], sample
         assert python_findings(sample, importable, library=True), sample
     assert python_findings(CLEAN_PYTHON, importable, library=False) == []
+    # An allowance lifts its undocumented module's rule alone: under it, jaxlib, its DMA-mapping
+    # bindings and every other planted sample are still found.
+    transfer = ("jax.experimental.transfer",)
+    used = [
+        "from jax.experimental import transfer\ntransfer.start_transfer_server(None)",
+        "from jax.experimental.transfer import start_transfer_server",
+        "def f(conn):\n    conn._poison_connection()",
+    ]
+    for sample in used:
+        assert python_findings(sample, importable, library=False)
+        assert python_findings(sample, importable, library=False, allowed=transfer) == [], sample
+    for sample in [s for s in PLANTED_PYTHON if "transfer" not in s and "_poison" not in s]:
+        assert python_findings(sample, importable, library=False, allowed=transfer), sample
     for sample in PLANTED_RUST:
         assert rust_findings(sample, library=False), sample
     assert rust_findings('let dir = std::env::var_os("TPU_XFER_TEST_DIR");', library=True)
