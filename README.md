@@ -1,5 +1,10 @@
 # tpu-xfer
 
+[![PyPI tpu-xfer](https://img.shields.io/pypi/v/tpu-xfer?label=tpu-xfer)](https://pypi.org/project/tpu-xfer/)
+[![PyPI tpu-xfer-jax](https://img.shields.io/pypi/v/tpu-xfer-jax?label=tpu-xfer-jax)](https://pypi.org/project/tpu-xfer-jax/)
+[![crates.io](https://img.shields.io/crates/v/tpu-xfer)](https://crates.io/crates/tpu-xfer)
+[![CI](https://github.com/salaki/tpu-xfer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/salaki/tpu-xfer/actions/workflows/ci.yml)
+
 A data-movement library for TPU hosts. It moves large tensors, model weights and KV caches between
 TPU HBM, host memory (pageable or pinned), local disk, GCS and the memory of peer hosts, at the
 rate of the path underneath: the DMA engines, the NICs, the disk or the object store.
@@ -35,9 +40,22 @@ Requirements:
 - CPython 3.12 or 3.13;
 - for HBM moves, a TPU host with exactly the JAX stack below.
 
-None of the packages is published yet: neither Python package is on PyPI, the crate is not on
-crates.io, and its manifest has `publish = false`. Until the release, build from source or depend on
-a commit of the repository.
+The Python packages are on PyPI and the crate is on crates.io:
+
+```sh
+pip install tpu-xfer                 # host memory, disk, GCS and peers; no jax
+pip install "tpu-xfer-jax[tpu]"      # adds HBM moves on a TPU host (brings jax, jaxlib, libtpu)
+pip install tpu-xfer-jax             # the HBM client on a CPU host, for tests (no libtpu)
+```
+
+```toml
+# Cargo.toml
+[dependencies]
+tpu-xfer = { version = "0.0.2", features = ["gcs"] }
+```
+
+To build the packages yourself instead, see [From source](#from-source) and
+[From a commit of the repository](#from-a-commit-of-the-repository) below.
 
 ### Versions
 
@@ -45,7 +63,7 @@ The versions are pinned, and every dependency is a public release, from PyPI or 
 
 | What | Version | Pinned by |
 |---|---|---|
-| `tpu-xfer`, `tpu-xfer-jax` | 0.0.1 | `Cargo.toml` and each package's `pyproject.toml` |
+| `tpu-xfer`, `tpu-xfer-jax` | 0.0.2 | `Cargo.toml` and each package's `pyproject.toml` |
 | `jax`, `jaxlib` | 0.12.1, exactly | `packages/tpu-xfer-jax/pyproject.toml`, checked at import (`PINS`) |
 | `libtpu` | 0.0.53.1, exactly | the `tpu` extra of `tpu-xfer-jax`, checked at import where installed |
 | Python | 3.12, 3.13 | `requires-python`; the wheel is abi3 |
@@ -123,21 +141,6 @@ tpu-xfer = { git = "https://github.com/salaki/tpu-xfer", rev = "<sha>", features
 [tool.uv.sources]
 tpu-xfer = { git = "https://github.com/salaki/tpu-xfer", rev = "<sha>" }
 tpu-xfer-jax = { git = "https://github.com/salaki/tpu-xfer", rev = "<sha>", subdirectory = "packages/tpu-xfer-jax" }
-```
-
-### After the release: PyPI and crates.io
-
-Once the packages are published, at the version in their metadata, 0.0.1:
-
-```sh
-pip install tpu-xfer                 # host memory, disk, GCS and peers; no jax
-pip install "tpu-xfer-jax[tpu]"      # adds HBM moves on a TPU host (brings jax, jaxlib, libtpu)
-pip install tpu-xfer-jax             # the HBM client on a CPU host, for tests (no libtpu)
-```
-
-```toml
-[dependencies]
-tpu-xfer = { version = "0.0.1", features = ["gcs"] }
 ```
 
 ### Crate features
@@ -362,7 +365,7 @@ Public modules:
 | `sums` | Integrity sums: the device checksum computed on the host (`run_sum`, `Lanes`) and CRC-32C combination (`crc32c_concat`) |
 | `topology` | The host as sysfs gives it: `Topology`, NUMA `Node`s and their CPUs, TPU `Device`s, `Nic`s and `NicKind` |
 
-### Usage rules (0.0.1)
+### Usage rules (0.0.2)
 
 These hold in Python and in Rust:
 - **A request has one post in flight at a time.** A post while an earlier post of the same request
@@ -703,7 +706,7 @@ takes its author from `CITATION.cff`.
 @software{tpu_xfer,
   title   = {tpu-xfer: A Data-Movement Library for TPU Hosts},
   author  = {<Author One> and <Author Two>},
-  version = {0.0.1},
+  version = {0.0.2},
   url     = {https://github.com/salaki/tpu-xfer},
   year    = {2026},
 }

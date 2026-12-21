@@ -1,11 +1,17 @@
 [package]
 name = "tpu-xfer"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 # The toolchain `rust-toolchain.toml` pins.
 rust-version = "1.99.1"
 license = "Apache-2.0"
-publish = false
+description = "A data-movement library for TPU hosts: moves buffers between host memory, local disk, GCS and peer hosts"
+repository = "https://github.com/salaki/tpu-xfer"
+homepage = "https://github.com/salaki/tpu-xfer"
+documentation = "https://docs.rs/tpu-xfer"
+readme = "README.md"
+keywords = ["tpu", "data-transfer", "hbm", "kv-cache", "gcs"]
+categories = ["concurrency", "asynchronous", "artificial-intelligence", "network-programming", "hardware-support"]
 # `internal/` holds the benches, design notes and checks that run only where the library is
 # developed. The crate leaves it out, and so does the sdist, which ships the crate's files.
 exclude = ["/internal"]

@@ -3,8 +3,9 @@
 targets = ["x86_64-unknown-linux-gnu"]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
-# This crate itself, which LICENSE covers.
-private = { ignore = true }
+# This crate itself, which LICENSE covers, is dropped from each license's users by about.hbs:
+# cargo-about's `private` setting ignores only crates with `publish = false`. Its LICENSE text is
+# one that other crates ship too, so no license is left with no users.
 workarounds = ["ring", "rustls"]
 accepted = [
   "Apache-2.0",

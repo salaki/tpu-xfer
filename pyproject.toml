@@ -1,10 +1,29 @@
 [project]
 name = "tpu-xfer"
-version = "0.0.1"
+version = "0.0.2"
+description = "A data-movement library for TPU hosts: moves buffers between host memory, local disk, GCS and peer hosts, and imports no jax"
+readme = "README.md"
 requires-python = ">=3.12,<3.14"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES", "CITATION.cff"]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: Implementation :: CPython",
+  "Programming Language :: Rust",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: System :: Networking",
+]
 dependencies = ["numpy>=1.26"]
+
+[project.urls]
+Repository = "https://github.com/salaki/tpu-xfer"
+Issues = "https://github.com/salaki/tpu-xfer/issues"
 
 [dependency-groups]
 # The tests run the HBM client (`tpu_xfer_jax`, whose package pins jax) on CPU devices.

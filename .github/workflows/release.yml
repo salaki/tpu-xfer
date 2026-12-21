@@ -1,0 +1,176 @@
+# Publishes a release when a tag vX.Y.Z is pushed: checks that the tag is the version of Cargo.toml,
+# of both pyproject.toml files and of CITATION.cff; runs CI's checks on the tagged commit; builds
+# and checks the tpu-xfer wheel and sdist and the tpu-xfer-jax wheel and sdist; then publishes them
+# to PyPI by trusted publishing, tpu-xfer first so that tpu-xfer-jax's pin resolves, and the crate
+# to crates.io where the repository variable CRATES_IO_TRUSTED_PUBLISHING is "true". No token is
+# stored in the repository: each publish job exchanges the workflow's OIDC token for one.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# A second push of the same tag waits for the first run instead of racing its uploads.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  UV_PYTHON_PREFERENCE: only-managed
+
+jobs:
+  version:
+    name: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag is the packages' version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag $TAG is not vX.Y.Z"; exit 1; }
+          want=${TAG#v}
+          failed=0
+          # check FILE VERSION: VERSION, read from FILE, is the tag's.
+          check() {
+            if [ "$2" != "$want" ]; then
+              echo "::error file=$1::$1 has version '$2', where the tag $TAG needs $want"
+              failed=1
+            fi
+          }
+          version_of() { sed -n 's/^version = "\([^"]*\)"$/\1/p' "$1"; }
+          check Cargo.toml "$(version_of Cargo.toml)"
+          check pyproject.toml "$(version_of pyproject.toml)"
+          jax=packages/tpu-xfer-jax/pyproject.toml
+          check "$jax" "$(version_of "$jax")"
+          check "$jax" "$(sed -n 's/.*"tpu-xfer==\([^"]*\)".*/\1/p' "$jax")"
+          check CITATION.cff "$(sed -n 's/^version: //p' CITATION.cff)"
+          exit "$failed"
+
+  ci:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  build:
+    name: build
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      # No caches: what is published is built from the tagged commit alone.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.5"
+          enable-cache: false
+      - run: uv python install 3.12
+      # Both wheels at the pyprojects' versions, each checked in fresh venvs of Python 3.12 and
+      # 3.13, then both sdists.
+      - run: scripts/build_xfer_wheel.sh --release dist
+      - run: uvx --from 'maturin>=1.15,<2' maturin sdist -o dist
+      - run: uv build -q --sdist --package tpu-xfer-jax -o dist
+      - run: uvx --from 'twine>=6.1' twine check --strict dist/*
+      - name: One directory for each package's two files
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          v=${TAG#v}
+          mkdir -p out/tpu-xfer out/tpu-xfer-jax
+          mv "dist/tpu_xfer-$v-cp312-abi3-manylinux_2_28_x86_64.whl" "dist/tpu_xfer-$v.tar.gz" \
+            out/tpu-xfer/
+          mv "dist/tpu_xfer_jax-$v-py3-none-any.whl" "dist/tpu_xfer_jax-$v.tar.gz" \
+            out/tpu-xfer-jax/
+          leftover=$(ls dist)
+          [ -z "$leftover" ] || { echo "::error::unexpected files in dist: $leftover"; exit 1; }
+          ls -l out/*
+          sha256sum out/*/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tpu-xfer
+          path: out/tpu-xfer/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tpu-xfer-jax
+          path: out/tpu-xfer-jax/
+          if-no-files-found: error
+
+  # The PyPI jobs run in the environment `pypi`, which each PyPI project's trusted publisher names.
+  # Only the publish jobs can mint an OIDC token, and the PyPI ones build nothing: they upload the
+  # build job's files.
+  pypi-tpu-xfer:
+    name: pypi tpu-xfer
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/tpu-xfer/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tpu-xfer
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+
+  # After tpu-xfer, whose exact version tpu-xfer-jax pins.
+  pypi-tpu-xfer-jax:
+    name: pypi tpu-xfer-jax
+    needs: pypi-tpu-xfer
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/tpu-xfer-jax/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tpu-xfer-jax
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+
+  # crates.io configures a trusted publisher on a crate that exists, so the crate's first
+  # version is published once by its owner with an API token (`cargo publish`), and the owner then
+  # adds this workflow as the crate's trusted publisher. Until then the repository variable
+  # CRATES_IO_TRUSTED_PUBLISHING is unset and this job is skipped; set it to "true" once the
+  # trusted publisher is configured.
+  crates-io:
+    name: crates.io
+    needs: pypi-tpu-xfer-jax
+    if: vars.CRATES_IO_TRUSTED_PUBLISHING == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      # Packages the crate, builds it from the package alone, and uploads it.
+      - run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

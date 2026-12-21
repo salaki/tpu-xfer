@@ -73,6 +73,18 @@ change to an HBM path should also be checked on a TPU host; say which in the pul
 - **A clear description.** Say what problem the change solves before how it solves it. Keep one
   topic for each pull request.
 
+## Releasing
+
+The maintainer cuts releases. A release bumps the version in `Cargo.toml`, both `pyproject.toml`
+files (with `tpu-xfer-jax`'s pin of `tpu-xfer`), both `CITATION.cff` files, `Cargo.lock` and
+`uv.lock`, and that change lands on `main` like any other. Then the maintainer tags the commit on
+`main` as `vX.Y.Z` and pushes the tag; only the maintainer can push a `v*` tag.
+`.github/workflows/release.yml` checks that the tag is the version in the manifests, runs CI's
+checks, builds and checks both packages' wheels and sdists, and publishes them to PyPI by trusted
+publishing, `tpu-xfer` before `tpu-xfer-jax`. Where the repository variable
+`CRATES_IO_TRUSTED_PUBLISHING` is `true`, it also publishes the crate to crates.io by trusted
+publishing. No publishing token is stored in the repository.
+
 ## License
 
 A contribution is licensed under the Apache License, Version 2.0, as section 5 of `LICENSE` says.

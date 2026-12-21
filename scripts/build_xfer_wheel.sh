@@ -5,13 +5,18 @@
 # tree is, at least 8 hex digits. Then checks the wheels in a fresh venv of each Python they are
 # for: tpu_xfer alone, its version, that it brings no jax, and a read of one of its agents' grants
 # into another's pinned pool; then tpu_xfer_jax beside it, its version, the jax and jaxlib it
-# brings, and a device checksum.
-# Usage: scripts/build_xfer_wheel.sh SHA [OUT]
+# brings, and a device checksum. With --release in place of SHA, the wheels keep the pyprojects'
+# own versions, as a release uploads them: PyPI refuses a local version such as +g<SHA>.
+# Usage: scripts/build_xfer_wheel.sh SHA|--release [OUT]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SHA=${1:?usage: scripts/build_xfer_wheel.sh SHA [OUT]}
+SHA=${1:?usage: scripts/build_xfer_wheel.sh SHA|--release [OUT]}
 OUT=${2:-dist}
-[[ $SHA =~ ^[0-9a-f]{8,40}$ ]] || { echo "not a commit sha: $SHA" >&2; exit 2; }
+LOCAL=""
+if [ "$SHA" != --release ]; then
+  [[ $SHA =~ ^[0-9a-f]{8,40}$ ]] || { echo "not a commit sha: $SHA" >&2; exit 2; }
+  LOCAL="+g${SHA:0:8}"
+fi
 PYPROJECTS=(pyproject.toml packages/tpu-xfer-jax/pyproject.toml)
 # The versions are set for the build alone: the tree keeps the packages' own.
 restore() {
@@ -24,9 +29,11 @@ VERSIONS=()
 for f in "${PYPROJECTS[@]}"; do
   base=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' "$f")
   [ -n "$base" ] || { echo "no version in $f" >&2; exit 1; }
-  cp "$f" "$f.orig"
-  sed -i "s/^version = \"$base\"$/version = \"$base+g${SHA:0:8}\"/" "$f"
-  VERSIONS+=("$base+g${SHA:0:8}")
+  if [ -n "$LOCAL" ]; then
+    cp "$f" "$f.orig"
+    sed -i "s/^version = \"$base\"$/version = \"$base$LOCAL\"/" "$f"
+  fi
+  VERSIONS+=("$base$LOCAL")
 done
 VERSION=${VERSIONS[0]}
 JAX_VERSION=${VERSIONS[1]}
