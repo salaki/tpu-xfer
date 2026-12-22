@@ -1,8 +1,8 @@
 # tpu-xfer
 
-[![PyPI tpu-xfer](https://img.shields.io/pypi/v/tpu-xfer?label=tpu-xfer)](https://pypi.org/project/tpu-xfer/)
-[![PyPI tpu-xfer-jax](https://img.shields.io/pypi/v/tpu-xfer-jax?label=tpu-xfer-jax)](https://pypi.org/project/tpu-xfer-jax/)
-[![crates.io](https://img.shields.io/crates/v/tpu-xfer)](https://crates.io/crates/tpu-xfer)
+[![PyPI tpu-xfer](https://img.shields.io/pypi/v/tpu-xfer?label=tpu-xfer&cacheSeconds=3600)](https://pypi.org/project/tpu-xfer/)
+[![PyPI tpu-xfer-jax](https://img.shields.io/pypi/v/tpu-xfer-jax?label=tpu-xfer-jax&cacheSeconds=3600)](https://pypi.org/project/tpu-xfer-jax/)
+[![crates.io](https://img.shields.io/crates/v/tpu-xfer?cacheSeconds=3600)](https://crates.io/crates/tpu-xfer)
 [![CI](https://github.com/salaki/tpu-xfer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/salaki/tpu-xfer/actions/workflows/ci.yml)
 
 A data-movement library for TPU hosts. It moves large tensors, model weights and KV caches between
@@ -90,7 +90,7 @@ import, and a new release needs a TPU run before its pins move:
   only.** `jax.dlpack.from_dlpack(..., copy=False)` imports host memory offered as DLPack's
   `kDLTPUHost` (20 in DLPack's `dlpack.h`) as a `pinned_host` array of the device named; jax
   0.12.1's changelog describes the `kDLTPUHost` import. Own-device imports only, as measured on a
-  v5p host on 12-19 under each of libtpu's `pinned_host` allocation modes: a device imports a
+  v5p host on 2026-12-19 under each of libtpu's `pinned_host` allocation modes: a device imports a
   whole array, its first page and a page inside it, and moves in place both ways through the
   import; every other device of the host refuses the same slots ("data must be already DMA mapped
   for the given location"), and a larger premapped buffer changes nothing. So the client imports
@@ -501,6 +501,7 @@ x = jax.device_put(np.arange(1 << 20, dtype=np.uint32), device)
 (region,) = agent.register_device(x, backend=backend.name)
 grant = agent.expose_pending([(region.nbytes,)], via=backend.name)
 agent.land(grant, 0, region.desc(0, region.nbytes))
+meta = agent.local_meta()
 
 # The reader, an agent of another process with a backend of its own, lands it in a region of a
 # struct; the source's metadata and the grant travel to it as bytes.
@@ -526,7 +527,7 @@ landed = into.owner.array
   peer share a connection, kept idle for the next request from that peer once they have landed.
 - **Versions.** jax and jaxlib 0.12.1 exactly, `tpu_xfer_jax`'s pins, checked as the module is
   imported. `jax.experimental.transfer` ships in jax and jaxlib, so the backend needs no extra.
-- **Rates.** Measured on v5p on 12-20, a peer's HBM into HBM, 16 GiB, in one job: 15.7–20.3 GB/s
+- **Rates.** Measured on v5p on 2026-12-20, a peer's HBM into HBM, 16 GiB, in one job: 15.7–20.3 GB/s
   over five sets of 3 timed rounds, with no error, 0.80–0.97x the same pair through the peer's
   ring and tcp in the same rounds (20.3 against 21.0 GB/s with that route's default chunks), and
   0.88–1.10x plain TCP.
@@ -560,7 +561,7 @@ Caveats:
 
 Every supported pair, measured in TPU v5p-16 jobs of two hosts. The pairs between HBM and pinned
 or pageable memory, peer host → HBM, peer HBM → pinned and peer HBM → HBM were measured in one job
-on 12-20, every other pair in one job on 12-16. Each pair ran once untimed as a warm-up, then in 3
+on 2026-12-20, every other pair in one job on 2026-12-16. Each pair ran once untimed as a warm-up, then in 3
 timed rounds; the table gives the median, and the landed bytes were checked by
 CRC-32C (for the HBM pairs, against the source). Each baseline is the raw or JAX-native path for
 the same bytes, timed in the same round on warm connections and clients. The ratio is the median
@@ -619,7 +620,7 @@ HBM. See "Known limits".
 The baselines: the `jax.device_put` loop puts 32 MiB at a time from `pinned_host` memory, 2 in
 flight a chip; ranged GETs are 16 MiB, 512 in flight, through one client; plain TCP is 32 streams,
 one Python thread each, timed once 8 GiB have already landed on the same streams. Plain TCP timed
-from its first connect ran at 13.1 GB/s in the job on 12-16.
+from its first connect ran at 13.1 GB/s in the job on 2026-12-16.
 
 ## Known limits
 
@@ -634,7 +635,7 @@ from its first connect ran at 13.1 GB/s in the job on 12-16.
   differs from host to host. Where the rate matters, keep the source or the destination in a pool
   allocated for the device (`alloc_pinned(..., device=d)`).
 - **GCS → HBM ran at 4.5 GB/s, 0.42x a direct read of the object into host memory** (10.9 GB/s,
-  on 12-16). A ring reads each 64 MiB chunk into a slot of its own as 4 GETs of 16 MiB, so it keeps
+  on 2026-12-16). A ring reads each 64 MiB chunk into a slot of its own as 4 GETs of 16 MiB, so it keeps
   at most 4 GETs in flight for each of its slots, against 512 for a direct read.
 - **GCS writes run at 0.69–0.79 GB/s, 0.68–0.85x a raw multipart upload of the same bytes** (0.95
   GB/s): pinned → GCS 0.69 (0.68x), pageable → GCS 0.79 (0.85x). The cause is not yet diagnosed.
@@ -684,11 +685,11 @@ from its first connect ran at 13.1 GB/s in the job on 12-16.
 | More GETs in flight for GCS → HBM | Not started | A ring whose source is an object keeps about 512 GETs in flight, as a direct read does, by cutting each 64 MiB chunk into 32 GETs of 2 MiB. Today a ring keeps at most 4 GETs of 16 MiB in flight for each of its slots, and GCS → HBM ran at 0.42x a direct read. First, measure raw GETs of 2 MiB, to see whether GETs that small reach the rate of 16 MiB GETs |
 | Split-ring routing for pageable sources | Not started | For a chip on the source's socket, every other chunk of a pageable → HBM request goes through the ring on the other socket, so that each socket carries about 1.5 bytes of memory traffic for each byte moved, not 2. The predicted ceiling is 118–126 GB/s, above pinned → HBM's 111; it has not been measured |
 | Arm-ready-ordered tcp pulls | Not started | A tcp read's cost per descriptor flat in its descriptors. Today a read waits for every descriptor's arm at once, each wait on a stream of its own: about 26 µs a descriptor at 2,048 descriptors on v5p, 79 µs at 32,768. Bounding the waits at once to the read's streams makes it flat (11–13 µs a descriptor from 256 to 32,768 descriptors on a CPU host), but a bound on waits that block can deadlock against a lender that arms in its own order, as a lent ring does once its slots are full. A bound free of deadlock needs pulls started in the order the arms come, from a watch of the read's arms, or an arm query that neither blocks nor holds a stream, behind a wire bump. A watch is sent again for the arms still pending, so a grant armed one descriptor at a time costs O(pending²) bytes of watches |
-| Backend capability flags and a versioned backend ABI | Partly done, after 0.0.1 | Flags a caller can query for what each backend does (as NIXL's backends report remote, local, notification and cancel support), and a version of the `Backend` trait and the Python backend protocol that `add_backend` checks for an exact match, so that a backend built for another version is refused at once. Today a backend declares only the memory-kind pairs it moves and whether it lends to peers, a segment store reports its capabilities (`caps`), a peer's metadata says whether it answers watches of arms, and only the wire between agents is versioned with an exact match (`WIRE_VERSION`) |
-| Strided descriptor lists | Not started, after 0.0.1 | One descriptor for blocks of one size at a fixed stride, the shape of paged KV, planned as one entry rather than one per block: llm-d found that the cost per descriptor dominates at 10k descriptors, and a tcp read's cost per descriptor here grows with the number of descriptors. Today descriptors that follow on from each other on both sides are coalesced into one run, on ring routes and in the `memcpy` backend, but blocks with gaps between them stay one descriptor each |
-| Cost estimate per backend | Partly done, after 0.0.1 | An optional estimate of a move's cost from each backend, for the planner to choose between the backends and routes of a pair. Today the `route` module estimates the cost of routes the caller defines, from static figures and observed rates, but backends give no estimate, and the planner takes the last added backend that moves the pair |
-| One telemetry schema | Not started, after 0.0.1 | One schema for every exporter, with latency histograms and a trace id per transfer, so that a slow transfer can be followed across agents and backends. Today the counters come in separate shapes and nothing exports them: `Agent.stats()`, each request's report, and `HbmBackend.counters` and `.timings` |
-| Benchmarks in two layers | Partly done, after 0.0.1 | A raw sweep of each pair and backend over sizes and descriptor counts, and a benchmark sized from a model's KV blocks, layers and batch, as NIXL splits NIXLBench and KVBench. Today the `chunk_diag` example sweeps the TCP chunk transport against plain TCP on one host; nothing sweeps the other backends or sizes a run from a model |
+| Backend capability flags and a versioned backend ABI | Partly done | Flags a caller can query for what each backend does (as NIXL's backends report remote, local, notification and cancel support), and a version of the `Backend` trait and the Python backend protocol that `add_backend` checks for an exact match, so that a backend built for another version is refused at once. Today a backend declares only the memory-kind pairs it moves and whether it lends to peers, a segment store reports its capabilities (`caps`), a peer's metadata says whether it answers watches of arms, and only the wire between agents is versioned with an exact match (`WIRE_VERSION`) |
+| Strided descriptor lists | Not started | One descriptor for blocks of one size at a fixed stride, the shape of paged KV, planned as one entry rather than one per block: llm-d found that the cost per descriptor dominates at 10k descriptors, and a tcp read's cost per descriptor here grows with the number of descriptors. Today descriptors that follow on from each other on both sides are coalesced into one run, on ring routes and in the `memcpy` backend, but blocks with gaps between them stay one descriptor each |
+| Cost estimate per backend | Partly done | An optional estimate of a move's cost from each backend, for the planner to choose between the backends and routes of a pair. Today the `route` module estimates the cost of routes the caller defines, from static figures and observed rates, but backends give no estimate, and the planner takes the last added backend that moves the pair |
+| One telemetry schema | Not started | One schema for every exporter, with latency histograms and a trace id per transfer, so that a slow transfer can be followed across agents and backends. Today the counters come in separate shapes and nothing exports them: `Agent.stats()`, each request's report, and `HbmBackend.counters` and `.timings` |
+| Benchmarks in two layers | Partly done | A raw sweep of each pair and backend over sizes and descriptor counts, and a benchmark sized from a model's KV blocks, layers and batch, as NIXL splits NIXLBench and KVBench. Today the `chunk_diag` example sweeps the TCP chunk transport against plain TCP on one host; nothing sweeps the other backends or sizes a run from a model |
 
 ## Contributing
 
@@ -705,7 +706,7 @@ takes its author from `CITATION.cff`.
 ```bibtex
 @software{tpu_xfer,
   title   = {tpu-xfer: A Data-Movement Library for TPU Hosts},
-  author  = {<Author One> and <Author Two>},
+  author  = {nicko},
   version = {0.0.2},
   url     = {https://github.com/salaki/tpu-xfer},
   year    = {2026},
