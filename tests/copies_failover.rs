@@ -1,9 +1,10 @@
 //! A read of copies from a source in another process that stops mid-read, its connections still
 //! open, as a relay's host does on TPU when another of its processes is killed: the reads in
 //! flight from it hang. The test runs its own binary again for the ignored test
-//! [`stopped_source_process`], which exposes the bytes the read reads; the parent stops that
-//! process once a descriptor has landed from it, and the read finishes from the other copy, one
-//! of the parent's own. The two trade the source's fields through a file in a directory both
+//! [`stopped_source_process`], which arms the first [`ARMED`] of the read's descriptors and never
+//! the rest, so that the read cannot finish from it alone; the parent stops that process once a
+//! descriptor has landed from it, and the read finishes from the other copy, one of the parent's
+//! own. The two trade the source's fields through a file in a directory both
 //! know. The parent fails the stopped source as soon as it stops, as a caller that learns a
 //! source has gone does, rather than at the source's stall bound.
 
@@ -21,6 +22,9 @@ const DIR: &str = "TPU_XFER_FAILOVER_DIR";
 /// are mid-transfer when it stops.
 const DESCS: usize = 64;
 const DESC: usize = 8 << 20;
+/// The descriptors the stopped source arms. A source that armed every descriptor could serve the
+/// whole read before its stop takes effect, as a read keeps every one of them in flight from it.
+const ARMED: usize = DESCS / 2;
 const T: Duration = Duration::from_secs(60);
 /// How long a source with descriptors in flight may land none before the read fails it, a bound
 /// a relay's read of copies on TPU may set.
@@ -182,8 +186,8 @@ fn a_read_of_copies_whose_source_stops_mid_read_lands_the_rest_from_another_with
     );
 }
 
-/// The source process: exposes the read's bytes for one read, publishes its fields, then waits
-/// to be stopped and killed.
+/// The source process: exposes the read's bytes for one read, arming the first [`ARMED`]
+/// descriptors, publishes its fields, then waits to be stopped and killed.
 #[test]
 #[ignore = "the source of a_read_of_copies_whose_source_stops_mid_read_lands_the_rest_from_another_within_its_bound"]
 fn stopped_source_process() {
@@ -194,9 +198,12 @@ fn stopped_source_process() {
     rt.block_on(async {
         let me = listening("stopped");
         let src = register(&me, &mut bytes);
-        let read = me
-            .expose(&summed(&src, &want), ExposeOpts::read(T))
-            .unwrap();
+        let descs = summed(&src, &want);
+        let sizes: Vec<(u64, Option<Sum>)> = descs.0.iter().map(|d| (d.len, d.sum)).collect();
+        let read = me.expose_pending(&sizes, ExposeOpts::read(T)).unwrap();
+        for (i, d) in descs.0.iter().take(ARMED).enumerate() {
+            me.land(&read, i, d).unwrap();
+        }
         let fields = Fields {
             meta: String::from_utf8(me.local_meta()).unwrap(),
             read,
