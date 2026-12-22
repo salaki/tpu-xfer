@@ -3,6 +3,7 @@
 [![PyPI tpu-xfer](https://img.shields.io/pypi/v/tpu-xfer?label=tpu-xfer&cacheSeconds=3600)](https://pypi.org/project/tpu-xfer/)
 [![PyPI tpu-xfer-jax](https://img.shields.io/pypi/v/tpu-xfer-jax?label=tpu-xfer-jax&cacheSeconds=3600)](https://pypi.org/project/tpu-xfer-jax/)
 [![crates.io](https://img.shields.io/crates/v/tpu-xfer?cacheSeconds=3600)](https://crates.io/crates/tpu-xfer)
+[![docs.rs](https://img.shields.io/docsrs/tpu-xfer?cacheSeconds=3600)](https://docs.rs/tpu-xfer)
 [![CI](https://github.com/salaki/tpu-xfer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/salaki/tpu-xfer/actions/workflows/ci.yml)
 
 A data-movement library for TPU hosts. It moves large tensors, model weights and KV caches between
@@ -33,11 +34,60 @@ The project has three parts:
 | Python package | `tpu-xfer` (import `tpu_xfer`) | the crate's Python bindings, an abi3 wheel. It imports no jax |
 | HBM client | `tpu-xfer-jax` (import `tpu_xfer_jax`) | the `hbm` backend (HBM to and from pinned host memory) and the device checksum, in pure Python over JAX |
 
+## Usage in brief
+
+What to install for each need ([Install](#install) has the versions and the other ways to
+install):
+
+| Need | Install | Import |
+|---|---|---|
+| Moves between host memory, files, GCS and peers' host memory, from Python | `pip install tpu-xfer` | `tpu_xfer` |
+| Moves to and from TPU HBM as well, on a TPU host | `pip install "tpu-xfer-jax[tpu]"` | `tpu_xfer`, `tpu_xfer_jax` |
+| Tests of HBM code on a CPU host | `pip install tpu-xfer-jax` | `tpu_xfer`, `tpu_xfer_jax` |
+| Moves between host memory, files, GCS and peers' host memory, from Rust | `tpu-xfer` (feature `gcs` for GCS) and `tokio`, as in [Install](#install) | crate `tpu_xfer` |
+
+The crate's own backends move no HBM: the HBM backend is `tpu_xfer_jax`'s, in Python.
+
+The rules that break code when missed:
+- **Add the HBM backend before allocating pinned memory.** Call
+  `agent.add_backend(tpu_xfer_jax.HbmBackend())` first, then `alloc_pinned(..., device=d)`.
+  Before the backend is added, `device` has no effect: the pool is the agent's own memory, and
+  its moves to and from HBM take one more host copy, through a ring. So does a pool allocated
+  with no `device`.
+- **No descriptor may cross a piece of pinned memory.** A request with one is refused with
+  `Invalid` ("crosses a ...-byte piece"). Python's `Region.descs()` cuts its descriptors at the
+  pieces. Rust's `Region::descs` is one descriptor over the whole region: give the pool one
+  piece, as the Rust quick start does, or cut the descriptors with `Region::desc`.
+- **A request has one post in flight at a time.** Posting it again before the earlier post has
+  ended raises `Busy`. Plan one request for each move that runs at once.
+- **A grant is one read within 30 s by default.** A second read, or a read past the grant's
+  deadline, is refused with `Revoked`. Python's `expose` takes `uses` and `deadline_s`, Rust's
+  takes them in `ExposeOpts`.
+- **An agent that peers in other processes read from or write into needs `listen`**
+  (`"ip:port"`; port 0 picks one). Without it, the agent serves no grants to other processes.
+- **A device region is a 1-D uint32 array of whole 4 KiB pages,** each addressable shard of it;
+  `register_device` refuses anything else with `Invalid`. Reshape or bitcast the array on the
+  device. A move into a device region replaces the region's array: read the bytes from
+  `region.owner.array`, not from the array that was registered.
+- **`tpu_xfer_jax` imports only with `jax` and `jaxlib` 0.12.1 and, where it is installed,
+  `libtpu` 0.0.53.1,** exactly. Any other version raises `ImportError`, naming each package, the
+  version found and the version required.
+- **On a CPU host, `HbmBackend` needs an `import_pinned`.** CPU jax has no import of host memory
+  as a `pinned_host` array without a copy, so tests give the backend an `import_pinned` that
+  copies the slot, as `python/tests/test_tpu_xfer_jax.py` does.
+
+Where the rest is: [Quick start](#quick-start) for whole programs, which CI runs on CPU;
+[API](#api) for every class, function and Rust item; [Usage rules](#usage-rules-002) for memory
+lifetimes and overlapping descriptors; [Supported pairs](#supported-pairs) for what moves in one
+hop and what goes through a ring; [Known limits](#known-limits); and
+[docs.rs](https://docs.rs/tpu-xfer) for the crate's documentation.
+
 ## Install
 
 Requirements:
 - Linux on x86_64 (the wheel is `manylinux_2_28_x86_64`);
 - CPython 3.12 or 3.13;
+- for the crate, Rust 1.99.1 or later (its `rust-version`);
 - for HBM moves, a TPU host with exactly the JAX stack below.
 
 The Python packages are on PyPI and the crate is on crates.io:
@@ -52,6 +102,7 @@ pip install tpu-xfer-jax             # the HBM client on a CPU host, for tests (
 # Cargo.toml
 [dependencies]
 tpu-xfer = { version = "0.0.2", features = ["gcs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 To build the packages yourself instead, see [From source](#from-source) and
@@ -90,7 +141,7 @@ import, and a new release needs a TPU run before its pins move:
   only.** `jax.dlpack.from_dlpack(..., copy=False)` imports host memory offered as DLPack's
   `kDLTPUHost` (20 in DLPack's `dlpack.h`) as a `pinned_host` array of the device named; jax
   0.12.1's changelog describes the `kDLTPUHost` import. Own-device imports only, as measured on a
-  v5p host on 2026-12-19 under each of libtpu's `pinned_host` allocation modes: a device imports a
+  v5p host on 19 December 2026 under each of libtpu's `pinned_host` allocation modes: a device imports a
   whole array, its first page and a page inside it, and moves in place both ways through the
   import; every other device of the host refuses the same slots ("data must be already DMA mapped
   for the given location"), and a larger premapped buffer changes nothing. So the client imports
@@ -154,6 +205,12 @@ tpu-xfer-jax = { git = "https://github.com/salaki/tpu-xfer", rev = "<sha>", subd
 The crate needs a tokio runtime: an `Agent` is made within one and runs its tasks on it.
 
 ## Quick start
+
+CI runs these programs on CPU. `python/tests/test_readme.py` runs the Python ones, the disk → HBM
+one with a file of its own and CPU's stand-in for the pinned import, and says how it checks every
+other block of this README. The Rust one is `examples/quick_start.rs`
+(`cargo run --example quick_start`), which `tests/readme_quick_start.rs` runs and compares with
+the block here.
 
 ### Python: a peer's host memory into pinned memory
 
@@ -222,7 +279,8 @@ async fn main() -> Result<(), tpu_xfer::Error> {
     let grant = src.expose(&region.descs(), ExposeOpts::read(Duration::from_secs(30)))?;
 
     let peer = dst.load_remote(&src.local_meta())?;
-    let pool = dst.alloc_pinned(64 << 20, 8 << 20, None, None)?;
+    // One piece: `descs()` is one descriptor over the region, and no descriptor may cross a piece.
+    let pool = dst.alloc_pinned(64 << 20, 64 << 20, None, None)?;
     let req = dst.request(
         Side::Remote(peer, grant),
         Side::Local(pool.descs()),
@@ -527,7 +585,7 @@ landed = into.owner.array
   peer share a connection, kept idle for the next request from that peer once they have landed.
 - **Versions.** jax and jaxlib 0.12.1 exactly, `tpu_xfer_jax`'s pins, checked as the module is
   imported. `jax.experimental.transfer` ships in jax and jaxlib, so the backend needs no extra.
-- **Rates.** Measured on v5p on 2026-12-20, a peer's HBM into HBM, 16 GiB, in one job: 15.7–20.3 GB/s
+- **Rates.** Measured on v5p on 20 December 2026, a peer's HBM into HBM, 16 GiB, in one job: 15.7–20.3 GB/s
   over five sets of 3 timed rounds, with no error, 0.80–0.97x the same pair through the peer's
   ring and tcp in the same rounds (20.3 against 21.0 GB/s with that route's default chunks), and
   0.88–1.10x plain TCP.
@@ -561,7 +619,7 @@ Caveats:
 
 Every supported pair, measured in TPU v5p-16 jobs of two hosts. The pairs between HBM and pinned
 or pageable memory, peer host → HBM, peer HBM → pinned and peer HBM → HBM were measured in one job
-on 2026-12-20, every other pair in one job on 2026-12-16. Each pair ran once untimed as a warm-up, then in 3
+on 20 December 2026, every other pair in one job on 16 December 2026. Each pair ran once untimed as a warm-up, then in 3
 timed rounds; the table gives the median, and the landed bytes were checked by
 CRC-32C (for the HBM pairs, against the source). Each baseline is the raw or JAX-native path for
 the same bytes, timed in the same round on warm connections and clients. The ratio is the median
@@ -620,7 +678,7 @@ HBM. See "Known limits".
 The baselines: the `jax.device_put` loop puts 32 MiB at a time from `pinned_host` memory, 2 in
 flight a chip; ranged GETs are 16 MiB, 512 in flight, through one client; plain TCP is 32 streams,
 one Python thread each, timed once 8 GiB have already landed on the same streams. Plain TCP timed
-from its first connect ran at 13.1 GB/s in the job on 2026-12-16.
+from its first connect ran at 13.1 GB/s in the job on 16 December 2026.
 
 ## Known limits
 
@@ -635,7 +693,7 @@ from its first connect ran at 13.1 GB/s in the job on 2026-12-16.
   differs from host to host. Where the rate matters, keep the source or the destination in a pool
   allocated for the device (`alloc_pinned(..., device=d)`).
 - **GCS → HBM ran at 4.5 GB/s, 0.42x a direct read of the object into host memory** (10.9 GB/s,
-  on 2026-12-16). A ring reads each 64 MiB chunk into a slot of its own as 4 GETs of 16 MiB, so it keeps
+  on 16 December 2026). A ring reads each 64 MiB chunk into a slot of its own as 4 GETs of 16 MiB, so it keeps
   at most 4 GETs in flight for each of its slots, against 512 for a direct read.
 - **GCS writes run at 0.69–0.79 GB/s, 0.68–0.85x a raw multipart upload of the same bytes** (0.95
   GB/s): pinned → GCS 0.69 (0.68x), pageable → GCS 0.79 (0.85x). The cause is not yet diagnosed.
@@ -693,15 +751,19 @@ from its first connect ran at 13.1 GB/s in the job on 2026-12-16.
 
 ## Contributing
 
-Contributions are welcome. `CONTRIBUTING.md` says how to build and test the code, what a pull
-request needs and how pull requests merge. Report a vulnerability privately, as `SECURITY.md`
-describes.
+Contributions are welcome.
+[`CONTRIBUTING.md`](https://github.com/salaki/tpu-xfer/blob/main/CONTRIBUTING.md) says how to build and test the
+code, what a pull request needs and how pull requests merge, and
+[`AGENTS.md`](https://github.com/salaki/tpu-xfer/blob/main/AGENTS.md) gives coding agents that change the code the
+same in brief. Report a vulnerability privately, as
+[`SECURITY.md`](https://github.com/salaki/tpu-xfer/blob/main/SECURITY.md) describes.
 
 ## How to cite
 
-If you use tpu-xfer in research or in a published system, please cite it. `CITATION.cff` in this
-repository has the citation metadata, and `NOTICE` has the attribution notice. The entry below
-takes its author from `CITATION.cff`.
+If you use tpu-xfer in research or in a published system, please cite it.
+[`CITATION.cff`](https://github.com/salaki/tpu-xfer/blob/main/CITATION.cff) has the citation metadata, and
+[`NOTICE`](https://github.com/salaki/tpu-xfer/blob/main/NOTICE) has the attribution notice. The entry below takes its
+author from `CITATION.cff`.
 
 ```bibtex
 @software{tpu_xfer,
@@ -715,8 +777,9 @@ takes its author from `CITATION.cff`.
 
 ## License
 
-Licensed under the Apache License, Version 2.0. See `LICENSE`. The licenses of the Rust crates
-the `tpu_xfer` extension links are in `THIRD_PARTY_LICENSES`.
+Licensed under the Apache License, Version 2.0. See [`LICENSE`](https://github.com/salaki/tpu-xfer/blob/main/LICENSE).
+The licenses of the Rust crates the `tpu_xfer` extension links are in
+[`THIRD_PARTY_LICENSES`](https://github.com/salaki/tpu-xfer/blob/main/THIRD_PARTY_LICENSES).
 
 ## Acknowledgements
 
