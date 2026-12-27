@@ -339,6 +339,11 @@ pub struct Batch {
     pub moves: Vec<Move>,
     /// When the engine cancels the batch, if it has not ended by then.
     pub deadline: Instant,
+    /// Whether the engine compares none of the batch's sums ([`crate::Verify::Deferred`]): a
+    /// backend that would check a move's bytes before they land in memory lands them and
+    /// reports their sums instead, with the sum their source was armed with
+    /// ([`Completion::armed_sum`]).
+    pub deferred: bool,
 }
 
 /// How far a request's moves have got: the moves landed and their bytes.

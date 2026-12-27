@@ -1,0 +1,257 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="960" viewBox="0 0 900 960" font-family="system-ui, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="title desc">
+<title id="title">tpu-xfer's rate over its same-job baseline's, TPU v5p-16, two hosts, one NIC each</title>
+<desc id="desc">A dot plot with one row for each pair, ordered from the lowest ratio to the highest, with lines at 1.0x and at the 0.8x release bar. Pairs below the release bar are red diamonds and say so in words: the pairs from pageable memory to HBM and from HBM to pageable memory, GCS to HBM, and pinned memory to GCS. All other pairs are blue dots.</desc>
+<rect x="0.5" y="0.5" width="899" height="959" rx="8" fill="#fcfcfb" stroke="#c3c2b7"/>
+<text x="24.0" y="34.0" font-size="18" fill="#0b0b0b" font-weight="600">tpu-xfer's rate as a ratio of the same-job baseline's</text>
+<text x="24.0" y="56.0" font-size="12.5" fill="#52514e">One dot for each pair, on TPU v5p-16, two hosts, one NIC each.</text>
+<text x="24.0" y="73.0" font-size="12.5" fill="#52514e">Measured 16 December 2026 and 20 December 2026.</text>
+<text x="24.0" y="90.0" font-size="12.5" fill="#52514e">Median of each round's ratio over 3 timed rounds; 1.0x is the baseline's own rate.</text>
+<circle cx="30.0" cy="118.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="46.0" y="122.0" font-size="12" fill="#52514e">At or above the 0.8x release bar</text>
+<polygon points="300.0,111.5 306.5,118.0 300.0,124.5 293.5,118.0" fill="#d03b3b" stroke="#fcfcfb" stroke-width="2"/>
+<text x="316.0" y="122.0" font-size="12" fill="#52514e">Below the 0.8x release bar</text>
+<circle cx="30.0" cy="138.0" r="5" fill="#fcfcfb" stroke="#898781" stroke-width="2"/>
+<text x="46.0" y="142.0" font-size="12" fill="#52514e">Ring: the ratio to a second baseline, where the table row lists two</text>
+<line x1="344.0" y1="184.0" x2="344.0" y2="844.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="344.0" y="859.0" font-size="11" fill="#52514e" text-anchor="middle">0.3</text>
+<line x1="391.0" y1="184.0" x2="391.0" y2="844.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="391.0" y="859.0" font-size="11" fill="#52514e" text-anchor="middle">0.4</text>
+<line x1="438.0" y1="184.0" x2="438.0" y2="844.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="438.0" y="859.0" font-size="11" fill="#52514e" text-anchor="middle">0.5</text>
+<line x1="485.0" y1="184.0" x2="485.0" y2="844.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="485.0" y="859.0" font-size="11" fill="#52514e" text-anchor="middle">0.6</text>
+<line x1="532.0" y1="184.0" x2="532.0" y2="844.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="532.0" y="859.0" font-size="11" fill="#52514e" text-anchor="middle">0.7</text>
+<line x1="579.0" y1="184.0" x2="579.0" y2="844.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="579.0" y="859.0" font-size="11" fill="#52514e" text-anchor="middle">0.8</text>
+<line x1="626.0" y1="184.0" x2="626.0" y2="844.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="626.0" y="859.0" font-size="11" fill="#52514e" text-anchor="middle">0.9</text>
+<line x1="673.0" y1="184.0" x2="673.0" y2="844.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="673.0" y="859.0" font-size="11" fill="#52514e" text-anchor="middle">1.0</text>
+<line x1="720.0" y1="184.0" x2="720.0" y2="844.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="720.0" y="859.0" font-size="11" fill="#52514e" text-anchor="middle">1.1</text>
+<line x1="767.0" y1="184.0" x2="767.0" y2="844.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="767.0" y="859.0" font-size="11" fill="#52514e" text-anchor="middle">1.2</text>
+<line x1="814.0" y1="184.0" x2="814.0" y2="844.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="814.0" y="859.0" font-size="11" fill="#52514e" text-anchor="middle">1.3</text>
+<line x1="579.0" y1="178.0" x2="579.0" y2="844.0" stroke="#d03b3b" stroke-width="1.5"/>
+<line x1="673.0" y1="178.0" x2="673.0" y2="844.0" stroke="#0b0b0b" stroke-width="1.5"/>
+<text x="579.0" y="172.0" font-size="11" fill="#0b0b0b" text-anchor="middle">0.8x release bar</text>
+<text x="673.0" y="172.0" font-size="11" fill="#0b0b0b" text-anchor="middle">1.0x baseline</text>
+<text x="579.0" y="878.0" font-size="11" fill="#52514e" text-anchor="middle">tpu-xfer's rate over the baseline's rate (higher is better)</text>
+<g>
+<title>GCS → HBM: ranged GETs 0.416x</title>
+<rect x="24.0" y="184.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="199.0" font-size="12" fill="#0b0b0b" font-weight="600" text-anchor="end">GCS → HBM</text>
+<polygon points="398.5,188.5 405.0,195.0 398.5,201.5 392.0,195.0" fill="#d03b3b" stroke="#fcfcfb" stroke-width="2"/>
+<text x="410.5" y="199.0" font-size="11.5" fill="#0b0b0b" font-weight="600" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">0.416x  below the release bar</text>
+</g>
+<g>
+<title>HBM → pageable: jax.device_put loop 0.604x</title>
+<rect x="24.0" y="206.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="221.0" font-size="12" fill="#0b0b0b" font-weight="600" text-anchor="end">HBM → pageable</text>
+<polygon points="486.9,210.5 493.4,217.0 486.9,223.5 480.4,217.0" fill="#d03b3b" stroke="#fcfcfb" stroke-width="2"/>
+<text x="498.9" y="221.0" font-size="11.5" fill="#0b0b0b" font-weight="600" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">0.604x  below the release bar</text>
+</g>
+<g>
+<title>pinned → GCS: a multipart upload 0.683x</title>
+<rect x="24.0" y="228.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="243.0" font-size="12" fill="#0b0b0b" font-weight="600" text-anchor="end">pinned → GCS</text>
+<polygon points="524.0,232.5 530.5,239.0 524.0,245.5 517.5,239.0" fill="#d03b3b" stroke="#fcfcfb" stroke-width="2"/>
+<text x="536.0" y="243.0" font-size="11.5" fill="#0b0b0b" font-weight="600" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">0.683x  below the release bar</text>
+</g>
+<g>
+<title>pageable → HBM, from a buffer just written: jax.device_put loop 0.712x; tpu-xfer pinned → HBM 0.745x</title>
+<rect x="24.0" y="250.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="265.0" font-size="12" fill="#0b0b0b" font-weight="600" text-anchor="end">pageable → HBM, from a buffer just written</text>
+<polygon points="553.1,254.5 559.6,261.0 553.1,267.5 546.6,261.0" fill="#fcfcfb" stroke="#d03b3b" stroke-width="2"/>
+<polygon points="537.6,254.5 544.1,261.0 537.6,267.5 531.1,261.0" fill="#d03b3b" stroke="#fcfcfb" stroke-width="2"/>
+<text x="565.1" y="265.0" font-size="11.5" fill="#0b0b0b" font-weight="600" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">0.712x; 0.745x  below the release bar</text>
+</g>
+<g>
+<title>pageable → HBM: jax.device_put loop 0.713x; tpu-xfer pinned → HBM 0.745x</title>
+<rect x="24.0" y="272.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="287.0" font-size="12" fill="#0b0b0b" font-weight="600" text-anchor="end">pageable → HBM</text>
+<polygon points="553.1,276.5 559.6,283.0 553.1,289.5 546.6,283.0" fill="#fcfcfb" stroke="#d03b3b" stroke-width="2"/>
+<polygon points="538.1,276.5 544.6,283.0 538.1,289.5 531.6,283.0" fill="#d03b3b" stroke="#fcfcfb" stroke-width="2"/>
+<text x="565.1" y="287.0" font-size="11.5" fill="#0b0b0b" font-weight="600" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">0.713x; 0.745x  below the release bar</text>
+</g>
+<g>
+<title>pageable → GCS: a multipart upload 0.851x</title>
+<rect x="24.0" y="294.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="309.0" font-size="12" fill="#0b0b0b" text-anchor="end">pageable → GCS</text>
+<circle cx="603.0" cy="305.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="615.0" y="309.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">0.851x</text>
+</g>
+<g>
+<title>pinned → HBM: jax.device_put loop 0.956x; the same loop from tpu-xfer's pool 0.962x</title>
+<rect x="24.0" y="316.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="331.0" font-size="12" fill="#0b0b0b" text-anchor="end">pinned → HBM</text>
+<circle cx="655.1" cy="327.0" r="5" fill="#fcfcfb" stroke="#2a78d6" stroke-width="2"/>
+<circle cx="652.3" cy="327.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="667.1" y="331.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">0.956x; 0.962x</text>
+</g>
+<g>
+<title>pinned → pageable: node-local copy 0.966x</title>
+<rect x="24.0" y="338.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="353.0" font-size="12" fill="#0b0b0b" text-anchor="end">pinned → pageable</text>
+<circle cx="657.0" cy="349.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="669.0" y="353.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">0.966x</text>
+</g>
+<g>
+<title>pinned → pinned: node-local copy 0.967x</title>
+<rect x="24.0" y="360.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="375.0" font-size="12" fill="#0b0b0b" text-anchor="end">pinned → pinned</text>
+<circle cx="657.5" cy="371.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="669.5" y="375.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">0.967x</text>
+</g>
+<g>
+<title>GCS → pageable: ranged GETs 0.968x</title>
+<rect x="24.0" y="382.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="397.0" font-size="12" fill="#0b0b0b" text-anchor="end">GCS → pageable</text>
+<circle cx="658.0" cy="393.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="670.0" y="397.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">0.968x</text>
+</g>
+<g>
+<title>pageable → pinned: node-local copy, 24 threads 0.969x</title>
+<rect x="24.0" y="404.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="419.0" font-size="12" fill="#0b0b0b" text-anchor="end">pageable → pinned</text>
+<circle cx="658.4" cy="415.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="670.4" y="419.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">0.969x</text>
+</g>
+<g>
+<title>HBM → pinned: jax.device_put loop 0.974x</title>
+<rect x="24.0" y="426.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="441.0" font-size="12" fill="#0b0b0b" text-anchor="end">HBM → pinned</text>
+<circle cx="660.8" cy="437.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="672.8" y="441.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">0.974x</text>
+</g>
+<g>
+<title>disk → disk: the disk read and written at once 0.979x</title>
+<rect x="24.0" y="448.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="463.0" font-size="12" fill="#0b0b0b" text-anchor="end">disk → disk</text>
+<circle cx="663.1" cy="459.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="675.1" y="463.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">0.979x</text>
+</g>
+<g>
+<title>pageable → pageable: node-local copy 0.981x</title>
+<rect x="24.0" y="470.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="485.0" font-size="12" fill="#0b0b0b" text-anchor="end">pageable → pageable</text>
+<circle cx="664.1" cy="481.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="676.1" y="485.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">0.981x</text>
+</g>
+<g>
+<title>GCS → pinned: ranged GETs 0.985x</title>
+<rect x="24.0" y="492.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="507.0" font-size="12" fill="#0b0b0b" text-anchor="end">GCS → pinned</text>
+<circle cx="666.0" cy="503.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="678.0" y="507.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">0.985x</text>
+</g>
+<g>
+<title>disk → HBM: O_DIRECT reads 1.0x</title>
+<rect x="24.0" y="514.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="529.0" font-size="12" fill="#0b0b0b" text-anchor="end">disk → HBM</text>
+<circle cx="673.0" cy="525.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="685.0" y="529.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">1.0x</text>
+</g>
+<g>
+<title>disk → pinned: O_DIRECT reads 1.0x</title>
+<rect x="24.0" y="536.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="551.0" font-size="12" fill="#0b0b0b" text-anchor="end">disk → pinned</text>
+<circle cx="673.0" cy="547.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="685.0" y="551.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">1.0x</text>
+</g>
+<g>
+<title>disk → pageable: O_DIRECT reads 1.0x</title>
+<rect x="24.0" y="558.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="573.0" font-size="12" fill="#0b0b0b" text-anchor="end">disk → pageable</text>
+<circle cx="673.0" cy="569.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="685.0" y="573.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">1.0x</text>
+</g>
+<g>
+<title>GCS → disk: O_DIRECT writes 1.006x</title>
+<rect x="24.0" y="580.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="595.0" font-size="12" fill="#0b0b0b" text-anchor="end">GCS → disk</text>
+<circle cx="675.8" cy="591.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="687.8" y="595.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">1.006x</text>
+</g>
+<g>
+<title>peer host → pinned: plain TCP 1.025x</title>
+<rect x="24.0" y="602.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="617.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer host → pinned</text>
+<circle cx="684.8" cy="613.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="696.8" y="617.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">1.025x</text>
+</g>
+<g>
+<title>HBM → disk: O_DIRECT writes 1.029x</title>
+<rect x="24.0" y="624.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="639.0" font-size="12" fill="#0b0b0b" text-anchor="end">HBM → disk</text>
+<circle cx="686.6" cy="635.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="698.6" y="639.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">1.029x</text>
+</g>
+<g>
+<title>pinned → disk: O_DIRECT writes 1.04x</title>
+<rect x="24.0" y="646.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="661.0" font-size="12" fill="#0b0b0b" text-anchor="end">pinned → disk</text>
+<circle cx="691.8" cy="657.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="703.8" y="661.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">1.04x</text>
+</g>
+<g>
+<title>peer host → disk: O_DIRECT writes 1.04x</title>
+<rect x="24.0" y="668.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="683.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer host → disk</text>
+<circle cx="691.8" cy="679.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="703.8" y="683.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">1.04x</text>
+</g>
+<g>
+<title>peer HBM → disk: O_DIRECT writes 1.04x</title>
+<rect x="24.0" y="690.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="705.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer HBM → disk</text>
+<circle cx="691.8" cy="701.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="703.8" y="705.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">1.04x</text>
+</g>
+<g>
+<title>pageable → disk: O_DIRECT writes 1.046x</title>
+<rect x="24.0" y="712.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="727.0" font-size="12" fill="#0b0b0b" text-anchor="end">pageable → disk</text>
+<circle cx="694.6" cy="723.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="706.6" y="727.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">1.046x</text>
+</g>
+<g>
+<title>peer host → pageable: plain TCP 1.105x</title>
+<rect x="24.0" y="734.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="749.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer host → pageable</text>
+<circle cx="722.3" cy="745.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="734.3" y="749.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">1.105x</text>
+</g>
+<g>
+<title>peer HBM → pageable: plain TCP 1.107x</title>
+<rect x="24.0" y="756.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="771.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer HBM → pageable</text>
+<circle cx="723.3" cy="767.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="735.3" y="771.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">1.107x</text>
+</g>
+<g>
+<title>peer HBM → HBM: plain TCP 1.144x</title>
+<rect x="24.0" y="778.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="793.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer HBM → HBM</text>
+<circle cx="740.7" cy="789.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="752.7" y="793.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">1.144x</text>
+</g>
+<g>
+<title>peer host → HBM: plain TCP 1.15x</title>
+<rect x="24.0" y="800.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="815.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer host → HBM</text>
+<circle cx="743.5" cy="811.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="755.5" y="815.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">1.15x</text>
+</g>
+<g>
+<title>peer HBM → pinned: plain TCP 1.164x</title>
+<rect x="24.0" y="822.0" width="852.0" height="22.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="837.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer HBM → pinned</text>
+<circle cx="750.1" cy="833.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="762.1" y="837.0" font-size="11.5" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="3" paint-order="stroke">1.164x</text>
+</g>
+<text x="24.0" y="910.0" font-size="12" fill="#0b0b0b">These are the rates we measured, not guarantees.</text>
+<text x="24.0" y="927.0" font-size="12" fill="#52514e">Data: docs/img/data/pairs.csv. The README table is the source.</text>
+</svg>

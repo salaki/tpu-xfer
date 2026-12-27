@@ -420,8 +420,8 @@ impl Topology {
                     })
                     .collect();
                 Err(Error::Invalid(format!(
-                    "the TPU functions span NUMA nodes ({}): name a node, or take a pool per \
-                     node",
+                    "the TPU functions span NUMA nodes ({}): name a node with `numa` (a device's \
+                     is in `tpu_xfer_jax.device_numa`'s map), or take a pool per node",
                     nodes.join(", ")
                 )))
             }

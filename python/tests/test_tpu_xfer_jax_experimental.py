@@ -400,3 +400,100 @@ def test_reads_in_flight_at_once_into_parts_of_one_region_land_as_its_arrays_are
         np.testing.assert_array_equal(
             got[k * WORDS : (k + 1) * WORDS], host_arrays(spec, 30 + k)[0]
         )
+
+
+def test_a_deferred_read_lands_a_lend_whose_checksum_is_not_its_bits_and_reports_both(
+    source, reader
+):
+    agent, _, peer = reader
+    _, call = source
+    want = host_arrays(ARRAYS, 3)
+    landing = _structs(agent, ARRAYS, jax.devices()[3])
+    into = xfer.DescList([r.desc(0, r.nbytes) for r in landing])
+    # The source's second descriptor is armed with a checksum its bits do not have.
+    grant = _lend(call, "deferred-corrupt", ARRAYS, 3, bad=[1])
+    request = agent.request(xfer.Remote(peer, grant), into, deadline_s=60.0, verify="deferred")
+    report = request.post().wait(90)
+    # Every descriptor landed, the corrupt lend's too, and the report holds the checksum of each
+    # as it landed beside the one it was lent with.
+    for r, w in zip(landing, want, strict=True):
+        assert np.asarray(r.owner.array).tobytes() == w.tobytes()
+    assert [s["got"] for s in report["sums"]] == [_lanes(w) for w in want]
+    assert report["armed_sums"][0] == _lanes(want[0])
+    assert report["armed_sums"][1] not in (None, _lanes(want[1]))
+    differs = xfer.mismatches(report)
+    assert [(m["desc"], m["got"]) for m in differs] == [(1, _lanes(want[1]))]
+    assert differs[0]["expected"] == report["armed_sums"][1]
+
+
+def test_parts_of_a_peers_words_land_deferred_each_destination_descriptors_checksum_reported(
+    source, reader
+):
+    agent, _, peer = reader
+    _, call = source
+    (want,) = host_arrays([((WORDS,), "uint32")], 5)
+    (region,) = agent.register_device(jax.device_put(np.zeros(WORDS, np.uint32), jax.devices()[2]),
+                                      backend="jax_transfer")  # fmt: skip
+    half = WORDS // 2
+    into = xfer.DescList([region.desc(4 * k * half, 4 * half) for k in range(2)])
+    grant = _lend(call, "deferred-words", [((WORDS,), "uint32")], 5, parts=PARTS)
+    request = agent.request(xfer.Remote(peer, grant), into, deadline_s=60.0, verify="deferred")
+    report = request.post().wait(90)
+    np.testing.assert_array_equal(np.asarray(region.owner.array), want)
+    lanes = [_lanes(want[k * half : (k + 1) * half], (k * half,)) for k in range(2)]
+    assert [s["got"] for s in report["sums"]] == lanes
+    # Each destination descriptor is two of the source's four, so no lend's sum is its expected.
+    assert len(report["armed_sums"]) == PARTS and None not in report["armed_sums"]
+    assert [s["expected"] for s in report["sums"]] == [None, None]
+
+
+def _deferred_into_region(agent, peer, call, name: str, base: int, bad=()):
+    """A deferred read of a peer's `PARTS` parts of words, each landed in a destination
+    descriptor of its own that starts at word `base` of a region of `2 * WORDS` words, then the
+    words after it. The words, the region, its descriptors and the report."""
+    (want,) = host_arrays([((WORDS,), "uint32")], 6)
+    (region,) = agent.register_device(jax.device_put(np.zeros(2 * WORDS, np.uint32), jax.devices()[4]),
+                                      backend="jax_transfer")  # fmt: skip
+    part = WORDS // PARTS
+    into = xfer.DescList([region.desc(4 * (base + k * part), 4 * part) for k in range(PARTS)])
+    grant = _lend(call, name, [((WORDS,), "uint32")], 6, parts=PARTS, bad=bad)
+    request = agent.request(xfer.Remote(peer, grant), into, deadline_s=60.0, verify="deferred")
+    return want, region, request.post().wait(90)
+
+
+@pytest.mark.parametrize("base", [0, WORDS // 2, WORDS])
+def test_a_deferred_read_into_part_of_a_region_expects_the_sum_of_the_words_where_they_land(
+    source, reader, base
+):
+    agent, _, peer = reader
+    _, call = source
+    want, region, report = _deferred_into_region(agent, peer, call, f"deferred-at-{base}", base)
+    part = WORDS // PARTS
+    np.testing.assert_array_equal(np.asarray(region.owner.array)[base : base + WORDS], want)
+    # Each destination descriptor's landed sum is of its words at their index in the region, and
+    # the sum its lend was armed with, which is of them at index 0 of the lend, is expected to
+    # be that.
+    lanes = [_lanes(want[k * part : (k + 1) * part], (base + k * part,)) for k in range(PARTS)]
+    assert [s["got"] for s in report["sums"]] == lanes
+    assert [s["expected"] for s in report["sums"]] == lanes
+    assert xfer.mismatches(report) == []
+
+
+@pytest.mark.parametrize("base", [0, WORDS])
+def test_a_deferred_read_into_part_of_a_region_reports_each_lend_whose_bits_have_another_sum(
+    source, reader, base
+):
+    agent, _, peer = reader
+    _, call = source
+    # The first and third lends are armed with a checksum their bits do not have: the first
+    # lands at word `base` of the region and the third elsewhere.
+    want, region, report = _deferred_into_region(agent, peer, call, f"deferred-bad-at-{base}",
+                                                 base, bad=[0, 2])  # fmt: skip
+    part = WORDS // PARTS
+    np.testing.assert_array_equal(np.asarray(region.owner.array)[base : base + WORDS], want)
+    differs = xfer.mismatches(report)
+    assert [m["desc"] for m in differs] == [0, 2]
+    for m in differs:
+        assert m["got"] == _lanes(want[m["desc"] * part : (m["desc"] + 1) * part],
+                                  (base + m["desc"] * part,))  # fmt: skip
+        assert m["expected"] != m["got"]

@@ -33,6 +33,9 @@ agent.request(ckpt.descs(), hbm.descs(), chunk_bytes=64 << 20).post().wait()
 weights = hbm.owner.array  # the array the bytes landed in
 ```
 
-The repository's README has the API, the supported pairs, the rates measured and the known limits.
+Requirements: Linux on x86_64 and CPython 3.12 or 3.13, as for `tpu-xfer`.
+
+The [repository's README](https://github.com/salaki/tpu-xfer#readme) has what `tpu-xfer` is for and
+when not to use it, the API, the supported pairs, the rates measured and the known limits.
 
 Licensed under the Apache License, Version 2.0. See `LICENSE`.

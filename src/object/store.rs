@@ -200,9 +200,10 @@ pub(crate) fn gcs_client(
         })
 }
 
-/// Objects under one root, keyed by their paths under it. Every request is attempted again while
-/// GCS throttles it (`throttle`), each attempt a new object_store request.
-pub struct Objects {
+/// Objects under one root of an object store, GCS's or a local directory's, keyed by their paths
+/// under it. Every request is attempted again while GCS throttles it (`throttle`), each attempt a
+/// new object_store request.
+pub(crate) struct StoreObjects {
     pub(crate) store: Arc<dyn ObjectStore>,
     pub(crate) prefix: String,
 }
@@ -215,7 +216,141 @@ pub struct ObjectInfo {
     pub generation: Option<String>,
 }
 
+/// Objects under one root, keyed by their paths under it: of GCS or a local directory (an object
+/// store, whose requests GCS throttles are attempted again as `throttle` says), or of a server
+/// of TensorStore's gRPC key-value protocol (feature `grpc`).
+pub struct Objects(Source);
+
+enum Source {
+    Store(StoreObjects),
+    #[cfg(feature = "grpc")]
+    Grpc(super::grpc::GrpcStore),
+}
+
+impl From<StoreObjects> for Objects {
+    fn from(store: StoreObjects) -> Self {
+        Self(Source::Store(store))
+    }
+}
+
+/// Runs `$call` on the store of `$objects`, named `$store` in it, whichever source it is.
+macro_rules! dispatch {
+    ($objects:expr, $store:ident => $call:expr) => {
+        match &$objects.0 {
+            Source::Store($store) => $call,
+            #[cfg(feature = "grpc")]
+            Source::Grpc($store) => $call,
+        }
+    };
+}
+
 impl Objects {
+    /// The objects under `root`: `gs://bucket/prefix` reads GCS (credentials from the
+    /// environment, as `object_store` resolves them), reached as `http` says and its requests
+    /// counted in `counts`; `grpc://host:port[/prefix][?query]` reads a gRPC key-value server
+    /// (see `grpc`); anything else is a local directory.
+    pub fn open(root: &str, http: &HttpOptions, counts: Arc<HttpCounts>) -> Result<Self> {
+        if root.starts_with("grpc://") {
+            #[cfg(feature = "grpc")]
+            return Ok(Self(Source::Grpc(super::grpc::GrpcStore::open(root)?)));
+            #[cfg(not(feature = "grpc"))]
+            return Err(ObjectError::Invalid(format!(
+                "{root}: this build has no grpc feature"
+            )));
+        }
+        Ok(StoreObjects::open(root, http, counts)?.into())
+    }
+
+    /// Whether the objects are a gRPC server's.
+    pub(crate) fn is_grpc(&self) -> bool {
+        match &self.0 {
+            Source::Store(_) => false,
+            #[cfg(feature = "grpc")]
+            Source::Grpc(_) => true,
+        }
+    }
+
+    /// The object's bytes, or `None` if it does not exist.
+    pub async fn get(&self, key: &str) -> Result<Option<Bytes>> {
+        Ok(self.get_with_info(key).await?.map(|(bytes, _)| bytes))
+    }
+
+    /// The object's bytes, with its size and the CRC-32C and generation its store reports for
+    /// it, or `None` if it does not exist.
+    pub async fn get_with_info(&self, key: &str) -> Result<Option<(Bytes, ObjectInfo)>> {
+        dispatch!(self, s => s.get_with_info(key).await)
+    }
+
+    /// The object's size, CRC-32C and generation, or `None` if it does not exist.
+    pub async fn head(&self, key: &str) -> Result<Option<ObjectInfo>> {
+        dispatch!(self, s => s.head(key).await)
+    }
+
+    /// Bytes `range` of the object as a stream of pieces, in order, as they arrive. A missing
+    /// object is an error. A range past the object's end is an error or yields fewer bytes than
+    /// requested, depending on the store; callers check the byte count.
+    pub async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Body> {
+        self.get_generation_range(key, None, range).await
+    }
+
+    /// [`Self::get_range`] of the object's generation `generation`, as [`Self::head`] gives it,
+    /// if given: every request of the read asks for that generation, a resumed one too, so that
+    /// its bytes are all that generation's. Once the object is replaced, a read of a replaced
+    /// generation that its store no longer keeps fails as `object_store::Error::NotFound`.
+    pub async fn get_generation_range(
+        &self,
+        key: &str,
+        generation: Option<String>,
+        range: Range<u64>,
+    ) -> Result<Body> {
+        dispatch!(self, s => s.get_generation_range(key, generation, range).await)
+    }
+
+    /// Writes `data`, its parts in order, as the object, replacing any object there. The object
+    /// becomes visible only once it is complete.
+    pub async fn put(&self, key: &str, data: &[Bytes]) -> Result<()> {
+        self.put_unless(key, data, &|| false).await.map(|_| ())
+    }
+
+    /// Writes `data`, its parts in order, as the object unless an object is there already (GCS:
+    /// the request's `x-goog-if-generation-match: 0`); whether it wrote it. The write is one
+    /// request however large the object, since GCS takes no precondition on the parts of a
+    /// multipart upload. A gRPC server's objects take no such write: it is refused.
+    pub async fn put_new(&self, key: &str, data: &[Bytes]) -> Result<bool> {
+        match &self.0 {
+            Source::Store(s) => s.put_new(key, data).await,
+            #[cfg(feature = "grpc")]
+            Source::Grpc(_) => Err(ObjectError::Invalid(
+                "a gRPC key-value store takes no create-only write".into(),
+            )),
+        }
+    }
+
+    /// The keys of the objects under `prefix`, a key's leading `/`-separated segments, and their
+    /// sizes, in no set order.
+    pub async fn list(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        dispatch!(self, s => s.list(prefix).await)
+    }
+
+    /// Deletes the object; whether it was there. A gRPC server does not say, so its answer is
+    /// whether the key was listed just before.
+    pub async fn delete(&self, key: &str) -> Result<bool> {
+        dispatch!(self, s => s.delete(key).await)
+    }
+
+    /// [`Self::put`], unless `stopped()` says to stop: then the write starts no further part,
+    /// and ends, the object unwritten, once its started parts have. Whether it wrote the object.
+    pub(crate) async fn put_unless(
+        &self,
+        key: &str,
+        data: &[Bytes],
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool> {
+        dispatch!(self, s => s.put_unless(key, data, stopped).await)
+    }
+}
+
+impl StoreObjects {
     /// The objects under `root`: `gs://bucket/prefix` reads GCS (credentials from the
     /// environment, as `object_store` resolves them), reached as `http` says and its requests
     /// counted in `counts`; anything else is a local directory.
@@ -249,11 +384,6 @@ impl Objects {
             format!("{}/{key}", self.prefix)
         };
         Path::parse(&full).map_err(|e| ObjectError::Invalid(e.to_string()))
-    }
-
-    /// The object's bytes, or `None` if it does not exist.
-    pub async fn get(&self, key: &str) -> Result<Option<Bytes>> {
-        Ok(self.get_with_info(key).await?.map(|(bytes, _)| bytes))
     }
 
     /// The object's bytes, with its size and the CRC-32C and generation its store reports for
@@ -299,17 +429,8 @@ impl Objects {
         .await
     }
 
-    /// Bytes `range` of the object as a stream of pieces, in order, as they arrive. A missing
-    /// object is an error. A range past the object's end is an error or yields fewer bytes than
-    /// requested, depending on the store; callers check the byte count.
-    pub async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Body> {
-        self.get_generation_range(key, None, range).await
-    }
-
-    /// [`Self::get_range`] of the object's generation `generation`, as [`Self::head`] gives it,
-    /// if given: every request of the read asks for that generation, a resumed one too, so that
-    /// its bytes are all that generation's. Once the object is replaced, a read of a replaced
-    /// generation that its store no longer keeps fails as `object_store::Error::NotFound`.
+    /// [`Objects::get_generation_range`] of this store: a read of a generation that GCS no longer
+    /// keeps fails as `object_store::Error::NotFound`.
     pub async fn get_generation_range(
         &self,
         key: &str,
@@ -328,12 +449,6 @@ impl Objects {
             })
         };
         throttle::resuming(key, range, open).await
-    }
-
-    /// Writes `data`, its parts in order, as the object, replacing any object there. The object
-    /// becomes visible only once it is complete.
-    pub async fn put(&self, key: &str, data: &[Bytes]) -> Result<()> {
-        self.put_unless(key, data, &|| false).await.map(|_| ())
     }
 
     /// Writes `data`, its parts in order, as the object unless an object is there already (GCS:
@@ -395,8 +510,8 @@ impl Objects {
         .await
     }
 
-    /// [`Self::put`], unless `stopped()` says to stop: then the write starts no further part,
-    /// and ends, the object unwritten, once its started parts have. Whether it wrote the object.
+    /// [`Objects::put_unless`] of this store: a write of several parts starts no further part once
+    /// `stopped()` says to stop.
     pub(crate) async fn put_unless(
         &self,
         key: &str,

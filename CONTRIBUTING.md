@@ -45,7 +45,7 @@ on 8 processes. CI runs the same checks in three jobs:
 
 | Job | Checks |
 |---|---|
-| `rust` | `Cargo.lock` is what cargo resolves; `THIRD_PARTY_LICENSES` is what `Cargo.lock` gives; `cargo fmt --check`; `cargo clippy --all-targets -D warnings` with no features, with `fake-gcs` and with `python`; `cargo test --features fake-gcs` |
+| `rust` | `Cargo.lock` is what cargo resolves; `THIRD_PARTY_LICENSES` is what `Cargo.lock` gives; `cargo fmt --check`; `cargo clippy --all-targets -D warnings` with no features, with `fake-gcs`, with `fake-gcs,fake-grpc` and with `python`; `cargo test --features fake-gcs,fake-grpc` |
 | `python` | `ruff check` and `ruff format --check`; pytest of `python/tests` |
 | `wheels` | both wheels, built and checked in fresh venvs of Python 3.12 and 3.13; the sdist |
 

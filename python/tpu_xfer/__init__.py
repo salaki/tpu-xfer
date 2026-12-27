@@ -42,6 +42,7 @@ from tpu_xfer._native import (
     DeviceBuffer,
     Error,
     Grant,
+    GrpcServer,
     IntegrityError,
     Invalid,
     IoError,
@@ -60,6 +61,7 @@ from tpu_xfer._native import (
     SegmentPrefix,
     SegmentStore,
     Span,
+    TransformError,
     Unavailable,
     WireMismatch,
     network,
@@ -87,6 +89,7 @@ __all__ = [
     "DeviceBuffer",
     "Error",
     "Grant",
+    "GrpcServer",
     "IntegrityError",
     "Invalid",
     "IoError",
@@ -105,9 +108,11 @@ __all__ = [
     "SegmentPrefix",
     "SegmentStore",
     "Span",
+    "TransformError",
     "Unavailable",
     "WireMismatch",
     "host_array",
+    "mismatches",
     "network",
     "node_of",
     "tpu_functions",
@@ -132,3 +137,11 @@ def host_array(at, dtype=np.uint8) -> np.ndarray:
         return np.zeros(0, dtype)
     raw = (ctypes.c_uint8 * nbytes).from_address(at.address)
     return np.frombuffer(raw, np.uint8).view(dtype)
+
+
+def mismatches(report: dict) -> list[dict]:
+    """The entries of a deferred request's `report["sums"]` whose descriptor landed with a sum
+    other than the one it was expected to have, each `{"desc", "got", "expected"}`; entries with
+    no expected sum are not among them. Empty if every expected sum matched, and for a request
+    that was not deferred."""
+    return [s for s in report["sums"] if s["expected"] is not None and s["expected"] != s["got"]]

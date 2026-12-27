@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="547" viewBox="0 0 900 547" font-family="system-ui, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="title desc">
+<title id="title">The pairs of memory kinds that tpu-xfer moves between</title>
+<desc id="desc">Two grids. On one host, rows are the source and columns the destination among pageable memory, pinned memory, disk, objects and HBM: 21 pairs, each a one-batch route (D) or a two-hop route through a ring (R), with disk to object, object to object, HBM to object and HBM to HBM unsupported. Across hosts, a read into this host from a peer's memory or a peer's HBM: 8 pairs, by one batch (D), a ring (R) or the peer's staging ring (P).</desc>
+<rect x="0.5" y="0.5" width="899" height="546" rx="8" fill="#fcfcfb" stroke="#c3c2b7"/>
+<text x="24.0" y="34.0" font-size="18" fill="#0b0b0b" font-weight="600">What tpu-xfer moves: 29 supported pairs of five kinds of memory</text>
+<text x="24.0" y="56.0" font-size="12.5" fill="#52514e">Each cell is one source (row) to one destination (column); the letter is the route.</text>
+<text x="24.0" y="94.0" font-size="14" fill="#0b0b0b" font-weight="600">On one host: 21 pairs</text>
+<text x="274.0" y="116.0" font-size="12" fill="#52514e" text-anchor="middle">to</text>
+<text x="146.0" y="128.0" font-size="12" fill="#0b0b0b" text-anchor="middle">pageable</text>
+<text x="210.0" y="128.0" font-size="12" fill="#0b0b0b" text-anchor="middle">pinned</text>
+<text x="274.0" y="128.0" font-size="12" fill="#0b0b0b" text-anchor="middle">disk</text>
+<text x="338.0" y="128.0" font-size="12" fill="#0b0b0b" text-anchor="middle">object</text>
+<text x="402.0" y="128.0" font-size="12" fill="#0b0b0b" text-anchor="middle">HBM</text>
+<text x="104.0" y="156.0" font-size="12" fill="#0b0b0b" text-anchor="end">pageable</text>
+<rect x="115.0" y="137.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="146.0" y="160.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<rect x="179.0" y="137.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="210.0" y="160.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<rect x="243.0" y="137.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="274.0" y="160.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<rect x="307.0" y="137.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="338.0" y="160.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<rect x="371.0" y="137.0" width="62.0" height="36.0" rx="4" fill="#9ec5f4"/>
+<text x="402.0" y="160.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">R</text>
+<text x="104.0" y="200.0" font-size="12" fill="#0b0b0b" text-anchor="end">pinned</text>
+<rect x="115.0" y="181.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="146.0" y="204.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<rect x="179.0" y="181.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="210.0" y="204.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<rect x="243.0" y="181.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="274.0" y="204.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<rect x="307.0" y="181.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="338.0" y="204.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<rect x="371.0" y="181.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="402.0" y="204.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<text x="104.0" y="244.0" font-size="12" fill="#0b0b0b" text-anchor="end">disk</text>
+<rect x="115.0" y="225.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="146.0" y="248.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<rect x="179.0" y="225.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="210.0" y="248.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<rect x="243.0" y="225.0" width="62.0" height="36.0" rx="4" fill="#9ec5f4"/>
+<text x="274.0" y="248.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">R</text>
+<rect x="307.0" y="225.0" width="62.0" height="36.0" rx="4" fill="#fcfcfb" stroke="#c3c2b7" stroke-width="1"/>
+<text x="338.0" y="248.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">–</text>
+<rect x="371.0" y="225.0" width="62.0" height="36.0" rx="4" fill="#9ec5f4"/>
+<text x="402.0" y="248.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">R</text>
+<text x="104.0" y="288.0" font-size="12" fill="#0b0b0b" text-anchor="end">object</text>
+<rect x="115.0" y="269.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="146.0" y="292.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<rect x="179.0" y="269.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="210.0" y="292.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<rect x="243.0" y="269.0" width="62.0" height="36.0" rx="4" fill="#9ec5f4"/>
+<text x="274.0" y="292.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">R</text>
+<rect x="307.0" y="269.0" width="62.0" height="36.0" rx="4" fill="#fcfcfb" stroke="#c3c2b7" stroke-width="1"/>
+<text x="338.0" y="292.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">–</text>
+<rect x="371.0" y="269.0" width="62.0" height="36.0" rx="4" fill="#9ec5f4"/>
+<text x="402.0" y="292.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">R</text>
+<text x="104.0" y="332.0" font-size="12" fill="#0b0b0b" text-anchor="end">HBM</text>
+<rect x="115.0" y="313.0" width="62.0" height="36.0" rx="4" fill="#9ec5f4"/>
+<text x="146.0" y="336.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">R</text>
+<rect x="179.0" y="313.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="210.0" y="336.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<rect x="243.0" y="313.0" width="62.0" height="36.0" rx="4" fill="#9ec5f4"/>
+<text x="274.0" y="336.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">R</text>
+<rect x="307.0" y="313.0" width="62.0" height="36.0" rx="4" fill="#fcfcfb" stroke="#c3c2b7" stroke-width="1"/>
+<text x="338.0" y="336.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">–</text>
+<rect x="371.0" y="313.0" width="62.0" height="36.0" rx="4" fill="#fcfcfb" stroke="#c3c2b7" stroke-width="1"/>
+<text x="402.0" y="336.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">–</text>
+<text x="24.0" y="222.0" font-size="12" fill="#52514e">from</text>
+<text x="460.0" y="94.0" font-size="14" fill="#0b0b0b" font-weight="600">Across hosts, read into this host: 8 pairs</text>
+<text x="740.0" y="116.0" font-size="12" fill="#52514e" text-anchor="middle">to</text>
+<text x="644.0" y="128.0" font-size="12" fill="#0b0b0b" text-anchor="middle">pageable</text>
+<text x="708.0" y="128.0" font-size="12" fill="#0b0b0b" text-anchor="middle">pinned</text>
+<text x="772.0" y="128.0" font-size="12" fill="#0b0b0b" text-anchor="middle">HBM</text>
+<text x="836.0" y="128.0" font-size="12" fill="#0b0b0b" text-anchor="middle">disk</text>
+<text x="602.0" y="156.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer host memory</text>
+<rect x="613.0" y="137.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="644.0" y="160.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<rect x="677.0" y="137.0" width="62.0" height="36.0" rx="4" fill="#256abf"/>
+<text x="708.0" y="160.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<rect x="741.0" y="137.0" width="62.0" height="36.0" rx="4" fill="#9ec5f4"/>
+<text x="772.0" y="160.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">R</text>
+<rect x="805.0" y="137.0" width="62.0" height="36.0" rx="4" fill="#9ec5f4"/>
+<text x="836.0" y="160.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">R</text>
+<text x="602.0" y="200.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer HBM</text>
+<rect x="613.0" y="181.0" width="62.0" height="36.0" rx="4" fill="#cde2fb"/>
+<text x="644.0" y="204.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">P</text>
+<rect x="677.0" y="181.0" width="62.0" height="36.0" rx="4" fill="#cde2fb"/>
+<text x="708.0" y="204.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">P</text>
+<rect x="741.0" y="181.0" width="62.0" height="36.0" rx="4" fill="#cde2fb"/>
+<text x="772.0" y="204.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">P + R</text>
+<rect x="805.0" y="181.0" width="62.0" height="36.0" rx="4" fill="#cde2fb"/>
+<text x="836.0" y="204.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">P + R</text>
+<text x="460.0" y="178.0" font-size="12" fill="#52514e">from</text>
+<rect x="25.0" y="361.0" width="26.0" height="20.0" rx="4" fill="#256abf"/>
+<text x="38.0" y="376.0" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">D</text>
+<text x="64.0" y="377.0" font-size="12" fill="#52514e">one batch on one backend</text>
+<rect x="461.0" y="361.0" width="26.0" height="20.0" rx="4" fill="#9ec5f4"/>
+<text x="474.0" y="376.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">R</text>
+<text x="500.0" y="377.0" font-size="12" fill="#52514e">two hops through a ring of local pinned memory</text>
+<rect x="25.0" y="393.0" width="26.0" height="20.0" rx="4" fill="#cde2fb"/>
+<text x="38.0" y="408.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">P</text>
+<text x="64.0" y="409.0" font-size="12" fill="#52514e">the peer stages its HBM through its own pinned ring, then TCP</text>
+<rect x="461.0" y="393.0" width="26.0" height="20.0" rx="4" fill="#fcfcfb" stroke="#c3c2b7" stroke-width="1"/>
+<text x="474.0" y="408.0" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="middle">–</text>
+<text x="500.0" y="409.0" font-size="12" fill="#52514e">not supported</text>
+<text x="24.0" y="450.0" font-size="12" fill="#52514e">object: GCS, a gRPC key-value server or a local directory.</text>
+<text x="24.0" y="467.0" font-size="12" fill="#52514e">pinned and HBM make one batch (D) where the HBM backend allocated the pinned memory for that device;</text>
+<text x="24.0" y="484.0" font-size="12" fill="#52514e">other pinned memory takes a ring (R), as pageable memory does.</text>
+<text x="24.0" y="514.0" font-size="12" fill="#0b0b0b">Each supported pair is accepted by the planner and has a CPU test.</text>
+</svg>

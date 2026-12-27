@@ -186,6 +186,8 @@ def test_a_request_cancelled_mid_ring_ends_with_nothing_landing_after():
 
 
 def test_the_write_program_is_compiled_at_registration_for_pieces_and_ring_chunks(monkeypatch):
+    # The moves of a batch are written one program a piece here, not grouped by their sizes.
+    monkeypatch.setattr(xjax, "GROUP_BYTES", 0)
     # The size of each compile of the program that writes a move's words into a part of a
     # device region, and the thread it ran on.
     compiles = []
@@ -294,6 +296,84 @@ def test_a_process_that_exits_with_a_request_in_its_ring_ends_cleanly_its_ring_l
     assert all(i < last for i, x in enumerate(lines) if x.startswith("TPU_XFER_TEST_DEREGISTERED"))
     # The HBM backend's thread ended at the shutdown, not left in jax's calls to finalize.
     assert "TPU_XFER_TEST_HBM_THREAD_ALIVE False" in lines, got.stdout
+
+
+_DROPPED = r"""
+import gc
+import sys
+import threading
+import time
+import jax
+import numpy as np
+import tpu_xfer as xfer
+import tpu_xfer_jax as xjax
+from jax.sharding import SingleDeviceSharding
+
+ended = threading.Event()
+
+
+def imported(slot, device):
+    return jax.device_put(np.array(slot), SingleDeviceSharding(device, memory_kind="pinned_host"))
+
+
+def work():
+    # A jitted function's first call traces it under jaxlib's frames, and the sleep leaves the
+    # GIL there.
+    @jax.jit
+    def f(x):
+        time.sleep(1.0)
+        return x + 1
+
+    f(np.zeros(4, np.uint32))
+    print("TPU_XFER_TEST_WORK_DONE", flush=True)
+    ended.set()
+
+
+class Finalizing:
+    # Garbage in a cycle, which the collector frees only in the interpreter's finalization (it
+    # is off), and whose sleep there, with the GIL released, is where a thread that returns from
+    # jaxlib's frames wakes: the interpreter ends it there. The sleep ends once the work has.
+    def __init__(self):
+        self.cycle = self
+
+    def __del__(self, ended=ended, sleep=time.sleep):
+        for _ in range(30):
+            if ended.is_set():
+                break
+            sleep(0.1)
+
+
+kept = []
+
+
+def load(keep):
+    agent = xfer.Agent("a")
+    hbm = xjax.HbmBackend(import_pinned=imported)
+    agent.add_backend(hbm)
+    n = (64 << 10) // 4
+    (region,) = agent.register_device(jax.device_put(np.zeros(n, np.uint32), jax.devices()[0]))
+    src = agent.register_host(np.ones(n, np.uint32).view(np.uint8))
+    agent.request(src.descs(), region.descs()).post().wait()
+    hbm.call(work)
+    if keep:
+        kept.append((agent, hbm, region, src))
+
+
+gc.disable()
+load(sys.argv[1] == "keep")
+Finalizing()
+"""
+
+
+@pytest.mark.parametrize("keep", ["keep", "drop"])
+def test_a_process_ends_the_thread_of_a_backend_whose_agent_it_dropped_before_the_exit(keep):
+    env = {**os.environ, "JAX_PLATFORMS": "cpu"}
+    got = subprocess.run([sys.executable, "-c", _DROPPED, keep], check=False, env=env,
+                         capture_output=True, text=True, timeout=300)  # fmt: skip
+    # Where the thread is still in jaxlib's frames at the interpreter's finalization, it is ended
+    # by an unwind of its stack that jaxlib's unwinder crashes in.
+    assert got.returncode == 0, (got.returncode, got.stderr[-4000:])
+    assert "TPU_XFER_TEST_WORK_DONE" in got.stdout.splitlines(), got.stdout
 
 
 _PEER = r"""

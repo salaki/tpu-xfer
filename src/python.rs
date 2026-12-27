@@ -53,6 +53,7 @@ mod exc {
     create_exception!(tpu_xfer, DeadlineExceeded, Error);
     create_exception!(tpu_xfer, Cancelled, Error);
     create_exception!(tpu_xfer, IntegrityError, Error);
+    create_exception!(tpu_xfer, TransformError, Error);
     create_exception!(tpu_xfer, IoError, Error);
     create_exception!(
         tpu_xfer,
@@ -101,6 +102,14 @@ fn py_err(e: crate::Error) -> PyErr {
             expected,
             got,
         } => integrity_error(msg, desc, expected, got),
+        crate::Error::Transform { desc, .. } => {
+            Python::attach(|py| {
+                let e = exc::TransformError::new_err(msg);
+                // A failure to set the attribute leaves the error as it is.
+                let _ = e.value(py).setattr("desc", desc);
+                e
+            })
+        }
         crate::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
             exc::NotFound::new_err(msg)
         }
@@ -287,12 +296,14 @@ impl PyAgent {
     /// workers from then: an agent of other `runtime_workers` than the runtime's is refused.
     /// `ring_slots_per_device` is the slots of the agent's own rings per device a ring serves
     /// beside their lookahead (`AgentConfig::ring_slots_per_device`): at least the moves an
-    /// HBM backend keeps in flight per device.
+    /// HBM backend keeps in flight per device. `tcp_window_bytes`, if given, bounds the bytes the
+    /// agent has pulled over tcp from one peer and not landed (`AgentConfig::tcp_window_bytes`).
     #[new]
     #[pyo3(signature = (name, listen = None, max_posted = 1024, threads_per_node = THREADS_PER_NODE,
                         tcp_streams = None, memcpy_part_bytes = crate::memcpy::PART_BYTES,
                         chunk_crc = true, nics = None, runtime_workers = None,
-                        ring_slots_per_device = crate::agent::RING_SLOTS_PER_DEVICE))]
+                        ring_slots_per_device = crate::agent::RING_SLOTS_PER_DEVICE,
+                        tcp_window_bytes = None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: &str,
@@ -305,6 +316,7 @@ impl PyAgent {
         nics: Option<Vec<(String, String)>>,
         runtime_workers: Option<usize>,
         ring_slots_per_device: u64,
+        tcp_window_bytes: Option<u64>,
     ) -> PyResult<Self> {
         if runtime_workers == Some(0) {
             return Err(exc::Invalid::new_err("a runtime of 0 workers"));
@@ -329,6 +341,7 @@ impl PyAgent {
             chunk_crc,
             nics,
             ring_slots_per_device,
+            tcp_window_bytes,
         };
         Agent::new(name, cfg).map(Self).map_err(py_err)
     }
@@ -485,6 +498,28 @@ impl PyAgent {
         r.map(PyRegion).map_err(py_err)
     }
 
+    /// [`Self::register_object`] of each of `urls`, in order, looked up at once: for the many keys
+    /// of the servers that one request reads. `nbytes`, if given, is one size or None for each
+    /// url.
+    #[pyo3(signature = (urls, nbytes = None))]
+    fn register_objects(
+        &self,
+        py: Python<'_>,
+        urls: Vec<String>,
+        nbytes: Option<Vec<Option<u64>>>,
+    ) -> PyResult<Vec<PyRegion>> {
+        let sizes = nbytes.unwrap_or_else(|| vec![None; urls.len()]);
+        if sizes.len() != urls.len() {
+            return Err(PyValueError::new_err("nbytes is one size for each url"));
+        }
+        let agent = self.0.clone();
+        let objects: Vec<(&str, Option<u64>)> =
+            urls.iter().map(String::as_str).zip(sizes).collect();
+        let r = py.detach(|| runtime().block_on(agent.register_objects(&objects)));
+        r.map(|regions| regions.into_iter().map(PyRegion).collect())
+            .map_err(py_err)
+    }
+
     /// Registers each addressable shard of `array`, a 1-D uint32 jax array of whole 4 KiB pages a
     /// shard, as a region of device memory of the shard's device, in the order of its
     /// `addressable_shards`; each region's owner is a `DeviceBuffer` of the shard's single-device
@@ -560,9 +595,10 @@ impl PyAgent {
     /// the device a backend allocated pinned memory for, else None; at a register `owner` the
     /// Python object that keeps the region's memory (`Span.owner`) if one does, else None), and
     /// on a thread of the backend's own, its `post(batch, completion)` and `cancel(batch_id)`. At
-    /// the interpreter's exit, once its batches have ended, the agent calls its `close()`, if it
-    /// has one, before it deregisters its regions: a backend ends its own threads there, and
-    /// returns False if one is still running, which leaves its regions registered.
+    /// the interpreter's exit, once its batches have ended, the module calls its `close()`, if it
+    /// has one, before it deregisters its regions, also where the agent and every region of it
+    /// were dropped before: a backend ends its own threads there, and returns False if one is
+    /// still running, which leaves its regions registered.
     ///
     /// A backend that lends memory to peers' backends of its name has an `address`, where they
     /// read what it lends, and `lend(uuid, span, timeout_s)` and `unlend(uuid)`, called as a
@@ -634,6 +670,43 @@ impl PyAgent {
                 peer.name()
             ))),
         }
+    }
+
+    /// Brings the streams to `peer` up to speed (`Agent::warm_up`): opens them, then carries
+    /// traffic over each until it has carried `bytes_per_stream` bytes or `seconds` have passed,
+    /// whichever is first. Returns `{"bytes", "seconds", "streams"}`: what it carried over all
+    /// the streams, the seconds it took and the streams. The call fails with a timeout after
+    /// `timeout_s`.
+    #[pyo3(signature = (peer, bytes_per_stream = 1 << 30, seconds = 1.0, timeout_s = 30.0))]
+    fn warm_up<'py>(
+        &self,
+        py: Python<'py>,
+        peer: &PyPeer,
+        bytes_per_stream: u64,
+        seconds: f64,
+        timeout_s: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (agent, peer) = (self.0.clone(), peer.0.clone());
+        let got = py.detach(|| {
+            runtime().block_on(async {
+                let warmed = agent.warm_up(&peer, bytes_per_stream, seconds);
+                tokio::time::timeout(secs(timeout_s), warmed).await
+            })
+        });
+        let warmed = match got {
+            Ok(r) => r.map_err(py_err)?,
+            Err(_) => {
+                return Err(PyTimeoutError::new_err(format!(
+                    "{}'s streams were not warmed up within {timeout_s} s",
+                    peer.name()
+                )))
+            }
+        };
+        let d = PyDict::new(py);
+        d.set_item("bytes", warmed.bytes)?;
+        d.set_item("seconds", warmed.seconds)?;
+        d.set_item("streams", warmed.streams)?;
+        Ok(d)
     }
 
     /// Grants one peer `uses` reads (or writes, if `write`) of `descs` for `deadline_s`. A grant
@@ -742,13 +815,16 @@ impl PyAgent {
     }
 
     /// Plans a request from `src` to `dst`, each a `DescList`, a `Remote` or a `Remotes`, or of
-    /// `src` a `Copies`, with each post's deadline `deadline_s` from the post; `verify` is "sums"
-    /// or "none". A request that no one backend moves runs through a ring of pinned memory,
+    /// `src` a `Copies`, with each post's deadline `deadline_s` from the post; `verify` is "sums",
+    /// "none", or "deferred" (no sum is compared: the report's `sums` hold each destination
+    /// descriptor's landed sum and expected one). With `transform` ("zstd"), each source
+    /// descriptor's bytes are decoded into the destination descriptor of the same index. A
+    /// request that no one backend moves runs through a ring of pinned memory,
     /// `ring` (a pinned `Region`) or the agent's own, in chunks of `chunk_bytes`. Of a read of
     /// copies: `have`, the descriptors (indices) the destination holds already, which are not
     /// read; and `source_stall_s`, how long a source with descriptors in flight may land none
     /// before it is failed.
-    #[pyo3(signature = (src, dst, deadline_s = 30.0, verify = "sums", notify = None, chunk_bytes = None, ring = None, have = None, source_stall_s = None))]
+    #[pyo3(signature = (src, dst, deadline_s = 30.0, verify = "sums", notify = None, chunk_bytes = None, ring = None, have = None, source_stall_s = None, transform = None))]
     #[allow(clippy::too_many_arguments)]
     fn request(
         &self,
@@ -762,14 +838,25 @@ impl PyAgent {
         ring: Option<&PyRegion>,
         have: Option<Vec<usize>>,
         source_stall_s: Option<f64>,
+        transform: Option<&str>,
     ) -> PyResult<PyReq> {
         let mut opts = ReqOpts::new(secs(deadline_s));
         opts.verify = match verify {
             "sums" => Verify::Sums,
             "none" => Verify::None,
+            "deferred" => Verify::Deferred,
             v => {
                 return Err(PyValueError::new_err(format!(
-                    "verify is sums or none, not {v:?}"
+                    "verify is sums, none or deferred, not {v:?}"
+                )))
+            }
+        };
+        opts.transform = match transform {
+            None => None,
+            Some("zstd") => Some(Arc::new(crate::transform::Zstd)),
+            Some(t) => {
+                return Err(PyValueError::new_err(format!(
+                    "transform is zstd, not {t:?}"
                 )))
             }
         };
@@ -874,6 +961,15 @@ impl PyRegion {
         self.0.numa_node()
     }
 
+    /// `count` blocks of `nbytes` at `offset + i * stride`, with no sum: a block has none of its
+    /// own. One block is the plain descriptor `desc` gives.
+    fn desc_strided(&self, offset: u64, nbytes: u64, stride: u64, count: u64) -> PyDesc {
+        PyDesc {
+            desc: self.0.desc_strided(offset, nbytes, stride, count),
+            region: self.0.clone(),
+        }
+    }
+
     /// `nbytes` at `offset`, with its CRC-32C or its device checksum (two uint32 lanes) if given.
     #[pyo3(signature = (offset, nbytes, crc32c = None, device_sum = None))]
     fn desc(
@@ -953,7 +1049,9 @@ fn sum_of(crc32c: Option<u32>, device_sum: Option<(u32, u32)>) -> PyResult<Optio
     }
 }
 
-/// `nbytes` at `offset` of a region, which it keeps registered, and their sum if known.
+/// `count` blocks of `block_nbytes` at `offset + i * stride` of a region, which it keeps
+/// registered (a plain descriptor is one block), and the sum of a plain descriptor's bytes if
+/// known.
 #[pyclass(module = "tpu_xfer._native", name = "Desc", frozen)]
 struct PyDesc {
     desc: Desc,
@@ -972,9 +1070,25 @@ impl PyDesc {
         self.desc.offset
     }
 
+    /// The bytes of every block.
     #[getter]
     fn nbytes(&self) -> u64 {
+        self.desc.nbytes()
+    }
+
+    #[getter]
+    fn block_nbytes(&self) -> u64 {
         self.desc.len
+    }
+
+    #[getter]
+    fn count(&self) -> u64 {
+        self.desc.count
+    }
+
+    #[getter]
+    fn stride(&self) -> u64 {
+        self.desc.stride
     }
 
     #[getter]
@@ -996,6 +1110,9 @@ impl PyDesc {
     /// The descriptor with `crc32c` or `device_sum` as its sum, in place of any it had.
     #[pyo3(signature = (crc32c = None, device_sum = None))]
     fn with_sum(&self, crc32c: Option<u32>, device_sum: Option<(u32, u32)>) -> PyResult<Self> {
+        if self.desc.count > 1 {
+            return Err(exc::Invalid::new_err("a strided descriptor has no sum"));
+        }
         let desc = Desc {
             sum: sum_of(crc32c, device_sum)?,
             ..self.desc
@@ -1012,9 +1129,12 @@ impl PyDesc {
             offset,
             len,
             sum,
+            count,
+            stride,
         } = self.desc;
         format!(
-            "Desc(region={}, offset={offset}, nbytes={len}, sum={sum:?})",
+            "Desc(region={}, offset={offset}, nbytes={len}, count={count}, stride={stride}, \
+             sum={sum:?})",
             region.0
         )
     }
@@ -1071,10 +1191,17 @@ impl PyDescList {
         }
     }
 
-    /// The descriptors' bytes.
+    /// The bytes of every block.
     #[getter]
     fn nbytes(&self) -> u64 {
-        self.list.0.iter().map(|d| d.len).sum()
+        self.list.nbytes()
+    }
+
+    /// The blocks of every descriptor: the count by which a descriptor of a grant made from the
+    /// list, and one in a report, is numbered.
+    #[getter]
+    fn nblocks(&self) -> usize {
+        self.list.nblocks()
     }
 }
 
@@ -1226,6 +1353,19 @@ fn report_dict<'py>(py: Python<'py>, r: &crate::Report) -> PyResult<Bound<'py, P
         }
     }
     d.set_item("armed_sums", armed)?;
+    d.set_item("source_bytes", r.source_bytes)?;
+    let sums = PyList::empty(py);
+    for s in &r.sums {
+        let sum = PyDict::new(py);
+        sum.set_item("desc", s.desc)?;
+        sum.set_item("got", sum_obj(py, s.got)?)?;
+        match s.expected {
+            Some(e) => sum.set_item("expected", sum_obj(py, e)?)?,
+            None => sum.set_item("expected", py.None())?,
+        }
+        sums.append(sum)?;
+    }
+    d.set_item("sums", sums)?;
     Ok(d)
 }
 
@@ -1293,13 +1433,16 @@ impl PyPosted {
     }
 
     /// The request's report (`{"bytes", "seconds", "nics", "sources", "corrupt", "hops",
-    /// "ring_wait_s", "armed_sums"}`, its nics those of `Agent.stats`, each `{"nic", "bytes",
-    /// "rate"}` of the bytes it received over tcp; of a read of copies, what it read from each
+    /// "ring_wait_s", "armed_sums", "source_bytes", "sums"}`, its nics those of `Agent.stats`, each
+    /// `{"nic", "bytes", "rate"}` of the bytes it received over tcp; of a read of copies, what it read from each
     /// source and each corrupt descriptor, as `copies` gives them, else empty; each backend its
     /// batches ran on in this process, `{"backend", "batches", "bytes", "seconds"}`, the seconds
     /// summed over the batches; the seconds its chunks waited for a ring slot, summed; and of a
     /// read of peers' grants over tcp, per source descriptor the sum its arm was made with, as
-    /// `copies` gives one, or None) once every byte has landed and checked, waiting at most
+    /// `copies` gives one, or None; the bytes read from the source, the destination's but for a
+    /// request with a transform; and of a request with `verify="deferred"`, per destination
+    /// descriptor `{"desc", "got", "expected"}`, the sum it landed with and the one it was
+    /// expected to have or None) once every byte has landed and checked, waiting at most
     /// `timeout_s` if given (TimeoutError past it); raises the request's error.
     #[pyo3(signature = (timeout_s = None))]
     fn wait<'py>(&self, py: Python<'py>, timeout_s: Option<f64>) -> PyResult<Bound<'py, PyDict>> {
@@ -1583,6 +1726,10 @@ struct PyBatch {
     /// Seconds from the post to the batch's deadline.
     #[pyo3(get)]
     timeout_s: f64,
+    /// Whether the agent compares none of the batch's sums: the backend lands bytes it would
+    /// check before landing them, and reports their sums, with `armed_sum`.
+    #[pyo3(get)]
+    deferred: bool,
 }
 
 #[pymethods]
@@ -1641,6 +1788,11 @@ impl PyCompletion {
     /// as uint32 words at their word index in the destination's region.
     fn device_summed(&self, index: usize, lanes: (u32, u32)) -> PyResult<()> {
         self.with(|c| c.device_summed(index, [lanes.0, lanes.1]))
+    }
+
+    /// Reports the device checksum move `index`'s source, a peer's lend, was armed with.
+    fn armed_sum(&self, index: usize, lanes: (u32, u32)) -> PyResult<()> {
+        self.with(|c| c.armed_sum(index, Sum::Device([lanes.0, lanes.1])))
     }
 
     /// Ends the batch, once nothing of it writes any destination any more: as cancelled if
@@ -1722,6 +1874,10 @@ impl Drop for BatchHeld {
 
 /// The Python backends of the module's agents, which [`shutdown`] closes.
 static BACKENDS: Mutex<Vec<Weak<PyBackend>>> = Mutex::new(Vec::new());
+/// The name and object of each Python backend dropped before [`shutdown`], which [`shutdown`]
+/// closes as it does the backends still held. Nothing is added once [`EXITING`] is set, which
+/// [`shutdown`] does with this lock held.
+static RETIRED: Mutex<Vec<(String, Py<PyAny>)>> = Mutex::new(Vec::new());
 
 /// A backend written in Python: its batches and cancels go, in order, to a thread of its own that
 /// calls the object with the GIL, once per batch.
@@ -1739,6 +1895,42 @@ struct PyBackend {
     /// The regions the object has been told of and not told gone, by id.
     told: Mutex<HashMap<u64, RegionInfo>>,
     batches: Arc<Batches>,
+}
+
+/// A backend dropped before [`shutdown`] has no agent or region left to reach it, but its object's
+/// own threads run on, and one still in a device runtime's calls when the interpreter finalizes
+/// is ended by an unwind of its stack that crashes. The object goes to [`RETIRED`] for
+/// [`shutdown`] to close.
+impl Drop for PyBackend {
+    fn drop(&mut self) {
+        let Some(obj) = self.obj.0.take() else { return };
+        let mut retired = RETIRED.lock().unwrap();
+        if EXITING.load(Ordering::SeqCst) {
+            drop(retired);
+            drop_attached(obj);
+        } else {
+            retired.push((self.name.clone(), obj));
+        }
+    }
+}
+
+/// Calls `obj`'s `close()`, if it has one, attached to the interpreter: whether the object's
+/// threads have ended, `None` if the module has shut down. A `close()` that returns nothing has
+/// ended them.
+fn close_object(obj: &Py<PyAny>) -> Option<bool> {
+    attached(|py| {
+        let closed = obj.bind(py).hasattr("close").and_then(|has| {
+            if !has {
+                return Ok(true);
+            }
+            let got = obj.call_method0(py, "close")?;
+            Ok(got.extract::<Option<bool>>(py)?.unwrap_or(true))
+        });
+        closed.unwrap_or_else(|e| {
+            e.write_unraisable(py, None);
+            true
+        })
+    })
 }
 
 impl PyBackend {
@@ -1805,21 +1997,7 @@ impl PyBackend {
         // thread's stack, which crashes the process where that stack is in a device runtime's
         // frames, and a thread still moving a region's bytes would touch memory being freed.
         let obj = self.obj.0.as_ref().expect("held until the backend goes");
-        let ended = attached(|py| {
-            let closed = obj.bind(py).hasattr("close").and_then(|has| {
-                if !has {
-                    return Ok(true);
-                }
-                // A close() that returns nothing (None) has ended its threads.
-                let got = obj.call_method0(py, "close")?;
-                Ok(got.extract::<Option<bool>>(py)?.unwrap_or(true))
-            });
-            closed.unwrap_or_else(|e| {
-                e.write_unraisable(py, None);
-                true
-            })
-        });
-        if ended == Some(false) {
+        if close_object(obj) == Some(false) {
             eprintln!(
                 "tpu_xfer: backend {}'s close() left threads running at exit: its regions \
                  stay registered, for the process's exit to free",
@@ -1934,6 +2112,7 @@ fn post(
         id: batch.id.0,
         moves,
         timeout_s,
+        deferred: batch.deferred,
     };
     if let Err(e) = obj.call_method1(py, "post", (batch, completion.clone_ref(py))) {
         completion.get().end(Err(crate::Error::Backend {
@@ -2432,22 +2611,25 @@ fn parts_of(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Vec<Bytes>> {
         let r = &r.get().0;
         return Ok(vec![lend(r, 0, r.len())?]);
     }
+    // The lent bytes of the blocks of `desc`, in order, once they are known to be in `region`.
+    let blocks = |region: &Region, desc: &Desc| -> PyResult<Vec<Bytes>> {
+        desc.check_shape(region.len()).map_err(py_err)?;
+        desc.blocks()
+            .map(|b| lend(region, b.offset, b.len))
+            .collect()
+    };
     if let Ok(d) = data.cast::<PyDesc>() {
         let d = d.get();
-        return Ok(vec![lend(&d.region, d.desc.offset, d.desc.len)?]);
+        return blocks(&d.region, &d.desc);
     }
     if let Ok(l) = data.cast::<PyDescList>() {
         let l = l.get();
-        let region = |d: &Desc| l.regions.iter().find(|r| r.id() == d.region);
-        return (l.list.0.iter())
-            .map(|d| {
-                lend(
-                    region(d).expect("a list keeps its regions"),
-                    d.offset,
-                    d.len,
-                )
-            })
-            .collect();
+        let mut parts = Vec::new();
+        for d in &l.list.0 {
+            let region = l.regions.iter().find(|r| r.id() == d.region);
+            parts.extend(blocks(region.expect("a list keeps its regions"), d)?);
+        }
+        return Ok(parts);
     }
     let buffer = PyBuffer::<u8>::get(data).map_err(|_| {
         PyTypeError::new_err("a put's data is bytes-like, a Region, a Desc or a DescList")
@@ -2680,14 +2862,59 @@ fn put_object(py: Python<'_>, url: &str, src: PyBuffer<u8>) -> PyResult<f64> {
     got.map_err(exc::IoError::new_err)
 }
 
+/// A server of host regions as the values of keys, read-only, which peers read as
+/// `grpc://host:port/key` objects: on the module's runtime, until dropped.
+#[pyclass(module = "tpu_xfer._native", name = "GrpcServer", frozen)]
+struct PyGrpcServer(crate::object::grpc::GrpcServer);
+
+#[pymethods]
+impl PyGrpcServer {
+    /// Listens on `listen` (`host:port`, port 0 picks one).
+    #[new]
+    #[pyo3(signature = (listen = "127.0.0.1:0"))]
+    fn new(py: Python<'_>, listen: &str) -> PyResult<Self> {
+        let got = py.detach(|| runtime().block_on(crate::object::grpc::GrpcServer::bind(listen)));
+        got.map(Self).map_err(py_err)
+    }
+
+    /// `host:port`.
+    #[getter]
+    fn address(&self) -> String {
+        self.0.addr().to_string()
+    }
+
+    /// Serves `nbytes` (default: to its end) of the host `region` from `offset` as the value of
+    /// `key`, in place, replacing any value the key holds; returns the key's new version, which
+    /// is its generation. The caller writes none of those bytes until `withdraw` of the key has
+    /// returned, or the key is published again and the reads of the earlier value have ended.
+    #[pyo3(signature = (key, region, offset = 0, nbytes = None))]
+    fn publish(
+        &self,
+        key: &str,
+        region: &PyRegion,
+        offset: u64,
+        nbytes: Option<u64>,
+    ) -> PyResult<u64> {
+        let nbytes = nbytes.unwrap_or_else(|| region.0.len().saturating_sub(offset));
+        // SAFETY: the caller's word, as the docstring says.
+        let published = unsafe { self.0.publish(key, &region.0, offset, nbytes) };
+        published.map_err(py_err)
+    }
+
+    /// Stops serving `key` and waits for the reads of its value to end; whether it was served.
+    fn withdraw(&self, py: Python<'_>, key: &str) -> bool {
+        py.detach(|| runtime().block_on(self.0.withdraw(key)))
+    }
+}
+
 /// How long [`shutdown`] waits for the batches the module's backends hold to end.
 const EXIT_GRACE: Duration = Duration::from_secs(30);
 
 /// Readies the module for the interpreter's exit, which `tpu_xfer` registers it for with
 /// `atexit`, so that it runs before the interpreter finalizes: closes every Python backend
 /// ([`PyBackend::close`]), its thread ended and the DMA mappings of its pools gone while the
-/// devices' client is still there; then no thread attaches to the interpreter through the
-/// module again.
+/// devices' client is still there, and the object of every backend dropped before
+/// ([`RETIRED`]); then no thread attaches to the interpreter through the module again.
 #[pyfunction]
 #[pyo3(name = "_shutdown")]
 fn shutdown(py: Python<'_>) {
@@ -2699,7 +2926,18 @@ fn shutdown(py: Python<'_>) {
         for b in &backends {
             b.close(deadline);
         }
-        EXITING.store(true, Ordering::SeqCst);
+        loop {
+            let mut retired = RETIRED.lock().unwrap();
+            let Some((name, obj)) = retired.pop() else {
+                EXITING.store(true, Ordering::SeqCst);
+                break;
+            };
+            drop(retired);
+            if close_object(&obj) == Some(false) {
+                eprintln!("tpu_xfer: backend {name}'s close() left threads running at exit");
+            }
+            drop_attached(obj);
+        }
         while ATTACHED.load(Ordering::SeqCst) > 0 {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -2728,6 +2966,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(put_object, m)?)?;
     m.add_class::<PyChunkServer>()?;
     m.add_class::<PyChunkClient>()?;
+    m.add_class::<PyGrpcServer>()?;
     m.add_class::<PyAgent>()?;
     m.add_class::<PyRegion>()?;
     m.add_class::<PyDesc>()?;
@@ -2758,6 +2997,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DeadlineExceeded", py.get_type::<exc::DeadlineExceeded>())?;
     m.add("Cancelled", py.get_type::<exc::Cancelled>())?;
     m.add("IntegrityError", py.get_type::<exc::IntegrityError>())?;
+    m.add("TransformError", py.get_type::<exc::TransformError>())?;
     m.add("IoError", py.get_type::<exc::IoError>())?;
     m.add("NotFound", py.get_type::<exc::NotFound>())?;
     m.add("PeerFailed", py.get_type::<exc::PeerFailed>())?;

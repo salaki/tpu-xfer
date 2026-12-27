@@ -1,0 +1,47 @@
+# tpu-xfer
+
+> tpu-xfer moves large buffers (checkpoints, model weights, KV caches) between TPU HBM, host memory, local disk, GCS, gRPC key-value servers and the memory of peer hosts, as checked, pipelined transfers inside the caller's process, with no daemon. It has a Rust crate (`tpu-xfer`, lib `tpu_xfer`), a Python package (`tpu-xfer`, import `tpu_xfer`, an abi3 wheel that imports no jax) and an HBM client (`tpu-xfer-jax`, import `tpu_xfer_jax`, pure Python over JAX). Pre-0.1: the API may change.
+
+How it works, in short: an `Agent` per process registers memory regions, which gives descriptor lists. A request names a source and a destination, and the library picks the backend for that pair; pairs that no single backend moves run in chunks through a ring of pinned host memory. Peers read or write a descriptor list through a grant that the caller carries between processes as bytes. Every descriptor is checked by CRC-32C (device checksum for HBM) as it lands. The model follows NIXL's: agent, registration, descriptor lists, metadata, grants, requests and notifications.
+
+Constraints that decide whether it fits: Linux x86_64 and CPython 3.12 or 3.13 only; TCP is the only network transport; HBM moves need exactly `jax` and `jaxlib` 0.12.1 and `libtpu` 0.0.53.1; HBM is a Python-side backend (`tpu_xfer_jax`), not part of the crate.
+
+## Start here
+
+- [README, raw](https://raw.githubusercontent.com/salaki/tpu-xfer/main/README.md): the whole documentation in one file, as Markdown.
+- [Usage in brief](https://github.com/salaki/tpu-xfer/blob/main/README.md#usage-in-brief): which package to use, and the rules that break code when missed (add the HBM backend before allocating pinned memory, no descriptor across a piece of pinned memory, one post in flight per request, one read per grant by default, `listen` for peers in other processes).
+- [Install](https://github.com/salaki/tpu-xfer/blob/main/README.md#install): `pip install tpu-xfer`, `pip install "tpu-xfer-jax[tpu]"`, and the crate.
+- [Quick start](https://github.com/salaki/tpu-xfer/blob/main/README.md#quick-start): whole programs in Python and Rust that CI runs.
+
+## API
+
+- [Python `tpu_xfer`](https://github.com/salaki/tpu-xfer/blob/main/README.md#python-tpu_xfer): every class, function and exception, with its arguments.
+- [Python `tpu_xfer_jax`](https://github.com/salaki/tpu-xfer/blob/main/README.md#python-tpu_xfer_jax): the HBM backend and the device checksum.
+- [Rust crate `tpu_xfer`](https://github.com/salaki/tpu-xfer/blob/main/README.md#rust-crate-tpu_xfer): the crate's items and modules.
+- [Usage rules](https://github.com/salaki/tpu-xfer/blob/main/README.md#usage-rules-003): memory lifetimes, strided descriptors, merging adjacent descriptors of KV-sized moves, and overlapping descriptors.
+- [Python type stubs](https://github.com/salaki/tpu-xfer/blob/main/python/tpu_xfer/_native.pyi): the signatures of the compiled extension, shipped with the wheel.
+- [docs.rs](https://docs.rs/tpu-xfer): the crate's rustdoc.
+- [Rust quick start](https://github.com/salaki/tpu-xfer/blob/main/examples/quick_start.rs) and [more examples](https://github.com/salaki/tpu-xfer/tree/main/examples).
+
+## What it supports
+
+- [Supported pairs](https://github.com/salaki/tpu-xfer/blob/main/README.md#supported-pairs): every source and destination memory kind, which are one hop and which go through a ring.
+- [Features](https://github.com/salaki/tpu-xfer/blob/main/README.md#features): grants, reads of copies, deferred verification, transforms, strided descriptors, GCS and gRPC sources.
+- [Known limits](https://github.com/salaki/tpu-xfer/blob/main/README.md#known-limits): what is slower than the raw path (the gRPC source's default workers, the tcp cost for each descriptor, small blocks into HBM, zstd decoding on v7x and v6e), that a KV move's rate depends on the number and size of its descriptors (the library merges none: merged or 16-block-chunk descriptors ran 5-22x the rate of per-block ones), and what is not supported.
+
+## Changing the code
+
+- [AGENTS.md](https://github.com/salaki/tpu-xfer/blob/main/AGENTS.md): the layout, the build and test commands and the conventions, for coding agents that change the repository.
+- [CONTRIBUTING.md](https://github.com/salaki/tpu-xfer/blob/main/CONTRIBUTING.md): how pull requests are made and merged.
+
+## Optional
+
+- [Performance](https://github.com/salaki/tpu-xfer/blob/main/README.md#performance): every supported pair against its raw baseline on v5p, with the hosts' facts.
+- [Pairs on v7x](https://github.com/salaki/tpu-xfer/blob/main/README.md#pairs-on-v7x): the same pairs between two v7x hosts, with two NICs.
+- [Pairs on v6e](https://github.com/salaki/tpu-xfer/blob/main/README.md#pairs-on-v6e): the same pairs between two v6e hosts, with one NIC, at smaller sizes than v7x.
+- [Features measured](https://github.com/salaki/tpu-xfer/blob/main/README.md#features-measured): the rates of write batching, KV blocks of 892,928 bytes as per-block, merged and chunked descriptors, deferred sums, the gRPC source, the transform stage, tcp reads, the window and `warm_up` on v5p, v6e and v7x, and the goals that were missed.
+- [Backlogged features](https://github.com/salaki/tpu-xfer/blob/main/README.md#backlogged-features)
+- [Experimental backends](https://github.com/salaki/tpu-xfer/blob/main/README.md#experimental-backends)
+- [Changelog](https://github.com/salaki/tpu-xfer/blob/main/CHANGELOG.md)
+- [PyPI: tpu-xfer](https://pypi.org/project/tpu-xfer/), [PyPI: tpu-xfer-jax](https://pypi.org/project/tpu-xfer-jax/) and [crates.io](https://crates.io/crates/tpu-xfer)
+- [Security policy](https://github.com/salaki/tpu-xfer/blob/main/SECURITY.md)

@@ -1,5 +1,6 @@
 //! The `object` backend (feature `gcs`): moves between objects of object stores, GCS's or a local
-//! directory's, and host memory of this process. A read is cut into ranges of at most
+//! directory's, or of gRPC key-value servers (`grpc`, feature `grpc`), and host memory of this
+//! process. A read is cut into ranges of at most
 //! [`RANGE_BYTES`], each a ranged GET whose body lands in the move's memory as it arrives, its
 //! CRC-32C taken as it goes; a move's CRC combines its ranges'. A read of a GCS object looked up
 //! is of the generation looked up, so that a writer replacing the object makes the read fail as
@@ -27,6 +28,8 @@ use crate::Error;
 
 #[cfg(any(test, feature = "fake-gcs"))]
 pub mod fake;
+#[cfg(feature = "grpc")]
+pub mod grpc;
 mod store;
 mod throttle;
 
@@ -85,6 +88,11 @@ pub const RANGE_BYTES: u64 = 16 << 20;
 
 /// The ranged GETs and uploads of the backend in flight at once, at most.
 pub const MAX_REQUESTS: usize = 512;
+
+/// The reads of a gRPC server's objects in flight at once, at most. With 32 connections to each
+/// server, an earlier reader of the protocol read fastest at this many, 1.5x as fast as at four
+/// connections and 512 reads.
+pub const GRPC_MAX_REQUESTS: usize = 1024;
 
 /// Splits `[0, bytes)` into consecutive ranges of at most `step` bytes.
 pub fn ranges(bytes: u64, step: u64) -> Vec<Range<u64>> {
@@ -162,13 +170,27 @@ pub(crate) struct Stores(pub(crate) Mutex<HashMap<String, Arc<Objects>>>);
 
 impl Stores {
     /// The store of the object at `url`, and the object's key in it: `gs://bucket/key` is GCS's,
-    /// and a path is a file of its directory's store.
+    /// `grpc://host:port/key[?query]` is a gRPC server's (one store for each query), and a path
+    /// is a file of its directory's store.
     pub(crate) fn object(&self, url: &str) -> std::result::Result<(Arc<Objects>, String), Error> {
         let named = || Error::Invalid(format!("{url} names no object"));
         let (root, key) = match url.strip_prefix("gs://") {
             Some(rest) => {
                 let (bucket, key) = rest.split_once('/').ok_or_else(named)?;
                 (format!("gs://{bucket}"), key.to_string())
+            }
+            None if url.starts_with("grpc://") => {
+                let rest = url
+                    .strip_prefix("grpc://")
+                    .expect("the guard names the scheme");
+                let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+                let (addr, key) = rest.split_once('/').ok_or_else(named)?;
+                let query = if query.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{query}")
+                };
+                (format!("grpc://{addr}{query}"), key.to_string())
             }
             None => {
                 let path = std::path::Path::new(url);
@@ -208,9 +230,27 @@ const PAIRS: [Pair; 4] = [
 /// The stop of each batch running.
 type Stops = Arc<Mutex<HashMap<BatchId, watch::Sender<bool>>>>;
 
+/// The requests in flight at once, at most, of the backend's objects of stores and of its
+/// objects of gRPC servers.
+struct Requests {
+    stores: Arc<Semaphore>,
+    grpc: Arc<Semaphore>,
+}
+
+impl Requests {
+    fn of(&self, objects: &Objects) -> Arc<Semaphore> {
+        let requests = if objects.is_grpc() {
+            &self.grpc
+        } else {
+            &self.stores
+        };
+        requests.clone()
+    }
+}
+
 pub(crate) struct ObjectBackend {
     rt: Handle,
-    requests: Arc<Semaphore>,
+    requests: Arc<Requests>,
     stops: Stops,
     times: Arc<LandTimes>,
 }
@@ -219,7 +259,10 @@ impl ObjectBackend {
     pub(crate) fn new(rt: Handle) -> Self {
         Self {
             rt,
-            requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
+            requests: Arc::new(Requests {
+                stores: Arc::new(Semaphore::new(MAX_REQUESTS)),
+                grpc: Arc::new(Semaphore::new(GRPC_MAX_REQUESTS)),
+            }),
             stops: Arc::default(),
             times: Arc::default(),
         }
@@ -246,7 +289,7 @@ impl Backend for ObjectBackend {
         self.rt.spawn(async move {
             let writes = (batch.moves.first()).is_some_and(|m| m.dst.kind() == MemKind::Object);
             let result = if writes {
-                write(&batch.moves, &done, &requests, &stop).await
+                write(&batch.moves, &done, &requests.stores, &stop).await
             } else {
                 read(batch.moves, &done, requests, times, stop.clone()).await
             };
@@ -280,12 +323,13 @@ fn object_of(m: &Span) -> &ObjectMem {
         .expect("an object span's region is an object")
 }
 
-/// Reads each move's object bytes into its memory, in ranges, up to `requests` at once, until
-/// they have landed, one fails, or `stop` is set; every range has ended when this returns.
+/// Reads each move's object bytes into its memory, in ranges, up to `requests` of each kind of
+/// store at once, until they have landed, one fails, or `stop` is set; every range has ended when
+/// this returns.
 async fn read(
     moves: Vec<Move>,
     done: &Completion,
-    requests: Arc<Semaphore>,
+    requests: Arc<Requests>,
     times: Arc<LandTimes>,
     mut stop: watch::Receiver<bool>,
 ) -> std::result::Result<(), Error> {
@@ -310,7 +354,7 @@ async fn read(
             let object = object_of(&src);
             let (objects, key) = (object.objects.clone(), object.key.clone());
             let generation = object.generation.clone();
-            let (requests, times, dst) = (requests.clone(), times.clone(), m.dst.clone());
+            let (requests, times, dst) = (requests.of(&objects), times.clone(), m.dst.clone());
             let range = src.offset + r.start..src.offset + r.end;
             reads.spawn(async move {
                 let _permit = requests.acquire_owned().await.expect("never closed");

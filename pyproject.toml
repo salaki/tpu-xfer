@@ -1,11 +1,25 @@
 [project]
 name = "tpu-xfer"
-version = "0.0.2"
-description = "A data-movement library for TPU hosts: moves buffers between host memory, local disk, GCS and peer hosts, and imports no jax"
+version = "0.0.3"
+description = "Moves large buffers (weights, KV caches, checkpoints) between TPU HBM, host memory, local disk, GCS and peer hosts, with checksums and no daemon. Imports no jax; the HBM client is tpu-xfer-jax"
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES", "CITATION.cff"]
+keywords = [
+  "tpu",
+  "jax",
+  "hbm",
+  "data-transfer",
+  "kv-cache",
+  "gcs",
+  "checkpoint",
+  "model-weights",
+  "llm-serving",
+  "pinned-memory",
+  "nixl",
+  "rust",
+]
 classifiers = [
   "Development Status :: 2 - Pre-Alpha",
   "Intended Audience :: Developers",
@@ -17,13 +31,22 @@ classifiers = [
   "Programming Language :: Python :: Implementation :: CPython",
   "Programming Language :: Rust",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Topic :: System :: Distributed Computing",
+  "Topic :: System :: Filesystems",
   "Topic :: System :: Networking",
+  "Typing :: Typed",
 ]
 dependencies = ["numpy>=1.26"]
 
 [project.urls]
+Homepage = "https://github.com/salaki/tpu-xfer"
 Repository = "https://github.com/salaki/tpu-xfer"
+Documentation = "https://docs.rs/tpu-xfer"
+"Python API" = "https://github.com/salaki/tpu-xfer#python-tpu_xfer"
+"crates.io" = "https://crates.io/crates/tpu-xfer"
 Issues = "https://github.com/salaki/tpu-xfer/issues"
+Changelog = "https://github.com/salaki/tpu-xfer/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 # The tests run the HBM client (`tpu_xfer_jax`, whose package pins jax) on CPU devices.
@@ -50,6 +73,8 @@ cache-keys = [
   { file = "pyproject.toml" },
   { file = "Cargo.toml" },
   { file = "Cargo.lock" },
+  { file = "build.rs" },
+  { file = "proto/**/*.proto" },
   { file = "src/**/*.rs" },
 ]
 

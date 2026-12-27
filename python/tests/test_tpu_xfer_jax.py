@@ -519,10 +519,11 @@ def _v5p(sys_root, groups: dict) -> None:
 
 
 class _Device:
-    """A device as `device_numa` reads one: its chip index on its host."""
+    """A device as `device_numa` reads one: its `local_hardware_id` and the core of its chip it is."""
 
-    def __init__(self, chip: int):
-        self.local_hardware_id = chip
+    def __init__(self, local_hardware_id: int, core_on_chip: int = 0):
+        self.local_hardware_id = local_hardware_id
+        self.core_on_chip = core_on_chip
 
 
 # libtpu's log lines, in its format, that name the vfio group of each chip it opens.
@@ -567,6 +568,49 @@ def test_each_device_maps_to_its_tpu_function_and_node_through_libtpus_log(tmp_p
     assert [(m["pci"], m["node"], m["by"]) for m in got.values()] == [(None, 1, "one_node")] * 2
 
 
+def _v7x(sys_root) -> None:
+    """A v7x host as one host's sysfs showed it: 8 TPU functions, 4 on each node, each in an IOMMU
+    group of its own (a pair's two functions in groups of their own); the gVNICs on their nodes."""
+    groups = {"0000:00:03.0": 5, "0000:00:03.1": 4, "0000:00:04.0": 6, "0000:00:04.1": 7,
+              "0000:c0:00.0": 3, "0000:c0:00.1": 2, "0000:c0:02.0": 1, "0000:c0:02.1": 0}  # fmt: skip
+    for pci, group in groups.items():
+        _function(sys_root, pci, "0x0076", "vfio-pci", 0 if pci.startswith("0000:00") else 1)
+        members = sys_root / "kernel/iommu_groups" / str(group) / "devices"
+        members.mkdir(parents=True)
+        (members / pci).symlink_to(sys_root / "bus/pci/devices" / pci)
+    _function(sys_root, "0000:00:05.0", "0x0042", "gve", 0)
+    _function(sys_root, "0000:c0:04.0", "0x0042", "gve", 1)
+
+
+# libtpu's log of that host: 4 chips opened, through the groups of the first function of each pair.
+_V7X_LOG = """I0101 00:00:00.000000    2502 async_driver.cc:508] [/dev/vfio/1 tpu0:pe0:3] vf_id:0 Driver opened.
+I0101 00:00:00.000000    2500 async_driver.cc:508] [/dev/vfio/6 tpu0:pe0:1] vf_id:0 Driver opened.
+I0101 00:00:00.000000    2501 async_driver.cc:508] [/dev/vfio/3 tpu0:pe0:2] vf_id:0 Driver opened.
+I0101 00:00:00.000000    2499 async_driver.cc:508] [/dev/vfio/5 tpu0:pe0:0] vf_id:0 Driver opened.
+"""
+
+
+@pytest.mark.parametrize("cores_first", [True, False])
+def test_the_devices_of_one_chip_share_its_function_and_node_on_a_host_of_two_devices_a_chip(
+    tmp_path, cores_first
+):
+    sys_root, logs = tmp_path / "sys", tmp_path / "logs"
+    _v7x(sys_root)
+    logs.mkdir()
+    (logs / f"tpu_driver.host.user.log.INFO.20260101-000000.{os.getpid()}").write_text(_V7X_LOG)
+    # 8 devices, `local_hardware_id` 0-7, over 4 chips: the two cores of a chip are either
+    # numbered after all the chips' first cores or beside each other.
+    devices = [_Device(k, k // 4 if cores_first else k % 2) for k in range(8)]
+    got = xjax.device_numa(devices, str(sys_root), str(logs))
+    chips = [k % 4 if cores_first else k // 2 for k in range(8)]
+    assert [m["chip"] for m in got.values()] == chips
+    # Chips 0-3 opened through vfio groups 5, 6, 3 and 1: the functions 00:03.0, 00:04.0, c0:00.0
+    # and c0:02.0, the first of each pair, on nodes 0, 0, 1 and 1.
+    pcis = ["0000:00:03.0", "0000:00:04.0", "0000:c0:00.0", "0000:c0:02.0"]
+    assert [(m["pci"], m["node"], m["by"]) for m in got.values()] == [
+        (pcis[c], c // 2, "libtpu_log") for c in chips]  # fmt: skip
+
+
 def test_a_device_region_is_on_the_node_it_is_registered_on_and_a_pools_node_is_read_back():
     agent = xfer.Agent("a")
     agent.add_backend(_hbm())
@@ -599,7 +643,11 @@ class _Recording(xjax.HbmBackend):
         return issued
 
 
-def test_batches_posted_at_once_share_waves_across_devices_with_two_puts_each_in_flight():
+def test_batches_posted_at_once_share_waves_across_devices_with_two_puts_each_in_flight(
+    monkeypatch,
+):
+    # Moves of a batch that are not adjacent are not grouped into one put here.
+    monkeypatch.setattr(xjax, "GROUP_BYTES", 0)
     agent, hbm = xfer.Agent("a"), _Recording()
     agent.add_backend(hbm)
     devices, n = jax.devices()[:4], 16 << 10
@@ -658,6 +706,7 @@ def test_a_batchs_adjacent_moves_into_a_device_are_put_and_written_as_one(
     # Eight descriptors of n words, the pool's pieces of four each; at most `put_descs` a put.
     n = 16 << 10
     monkeypatch.setattr(xjax, "H2D_PUT_BYTES", put_descs * 4 * n)
+    monkeypatch.setattr(xjax, "GROUP_BYTES", 0)
     agent, hbm = xfer.Agent("a"), _hbm()
     agent.add_backend(hbm)
     (region,) = agent.register_device(jax.device_put(np.zeros(8 * n, np.uint32), jax.devices()[0]))

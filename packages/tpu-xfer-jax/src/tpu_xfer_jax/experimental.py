@@ -114,8 +114,8 @@ class _Batch:
     the moves whose bits landed with a checksum other than their source's, `(move, expected,
     got)` each."""
 
-    def __init__(self, n: int, completion):
-        self.left, self.completion = n, completion
+    def __init__(self, n: int, completion, deferred: bool):
+        self.left, self.completion, self.deferred = n, completion, deferred
         self.stop = threading.Event()
         self.failed, self.corrupt = [], []
 
@@ -144,6 +144,8 @@ class JaxTransferBackend:
     until then), or a part of a region of words, written in place by a program that donates the
     region's array. Before the landed bits go in the region, their checksum is checked against
     the source's: a mismatch fails the read with an `IntegrityError` naming the source descriptor.
+    A deferred request (`verify="deferred"`) puts the bits in their region unchecked instead, and
+    its report gives the checksum each was lent with (`armed_sums`) beside the one it landed with.
     Each move's checksum where it landed is reported too, of a region of words as words at their
     word index in the region, else as the array's `checksum`, so that the descriptors' own device
     sums are checked as well.
@@ -203,12 +205,14 @@ class JaxTransferBackend:
     # region but what a lend arms.
 
     def register(self, info: dict) -> None:
-        pass
+        """Ignores the region: the backend keeps nothing of a region but what a lend arms."""
 
     def deregister(self, info: dict) -> None:
-        pass
+        """Ignores the region: the backend keeps nothing of a region but what a lend arms."""
 
     def lend(self, uuid: int, span, timeout_s: float) -> None:
+        """Arms the span's array, or part of it, with its device checksum on jax's transfer server
+        under `uuid`, until `timeout_s` seconds have passed."""
         deadline = time.monotonic() + timeout_s
         array = span.owner.array
         if not isinstance(array, jax.Array):
@@ -232,10 +236,12 @@ class JaxTransferBackend:
         self.server.await_pull(uuid, [armed, summed], timeout=_when(deadline))
 
     def unlend(self, uuid: int) -> None:
-        # jax's transfer server takes no arm back: the arm lasts until its deadline (`sweep`).
-        pass
+        """Does nothing: jax's transfer server takes no arm back, so the arm lasts until its deadline
+        (`sweep` drops it)."""
 
     def post(self, batch, completion) -> None:
+        """Queues one pull for each move of the batch, or ends the batch at once if a move is
+        refused or it has none."""
         refused = _refused(batch.moves)
         if refused is not None:
             completion.done(error=refused)
@@ -244,13 +250,14 @@ class JaxTransferBackend:
             completion.done()
             return
         deadline = time.monotonic() + batch.timeout_s
-        b = _Batch(len(batch.moves), completion)
+        b = _Batch(len(batch.moves), completion, batch.deferred)
         with self._lock:
             self._batches[batch.id] = b
         for i, (src, dst) in enumerate(batch.moves):
             self._pulls.submit(self._move, batch.id, b, i, src, dst, deadline)
 
     def cancel(self, batch_id: int) -> None:
+        """Stops the pulls of a batch."""
         with self._lock:
             b = self._batches.get(batch_id)
         if b is not None:
@@ -270,7 +277,8 @@ class JaxTransferBackend:
 
     def _move(self, batch_id: int, b: _Batch, i: int, src, dst, deadline: float) -> None:
         """Pulls move `i` of batch `batch_id`, the lend `src` into `dst`, by `deadline`; checks it
-        against its source's checksum and puts it in its region."""
+        against its source's checksum and puts it in its region, or of a deferred batch puts it
+        there and reports the two checksums."""
         try:
             buf = dst.owner
             (device,) = buf.array.sharding.device_set
@@ -287,9 +295,14 @@ class JaxTransferBackend:
                 return jax.block_until_ready(conn.pull(src.uuid, specs, timeout=_when(deadline)))
 
             x, lent = self._bounded((batch_id, src.address), src.uuid, deadline, b.stop, pull)
-            got = checksum(x)
-            lent, got = _lanes(lent), _lanes(got)
-            if lent != got:
+            lent = _lanes(lent)
+            if b.deferred:
+                # Landed unchecked: the agent reports the lend's checksum beside the landed one.
+                landed = self._put(buf, dst, x, None, whole)
+                b.completion.armed_sum(i, self._armed_where_landed(dst, x, lent, landed))
+                b.completion.device_summed(i, landed)
+                b.completion.landed(dst.nbytes)
+            elif lent != (got := _lanes(checksum(x))):
                 with self._lock:
                     b.corrupt.append((i, lent, got))
             else:
@@ -300,16 +313,28 @@ class JaxTransferBackend:
                 b.failed.append(f"{type(e).__name__}: {e}")
         self._settle(batch_id, b)
 
+    @staticmethod
+    def _armed_where_landed(dst, x: jax.Array, lent: tuple, landed: tuple) -> tuple:
+        """The checksum `lent`, which a lend is armed with, of its words at index 0, as the
+        words of `x` would have it at the index of `dst` in its region, where `landed` is their
+        checksum: the checksum weighs a word by its index, so two taken at other indices differ
+        for the same words. `lent` itself if the words of `x` do not have it, and for a
+        destination at index 0, where the two are comparable as they are."""
+        if dst.offset == 0 or _lanes(checksum(x)) != lent:
+            return lent
+        return landed
+
     def _put(self, buf, dst, x: jax.Array, got: tuple, whole: bool) -> tuple:
         """Puts `x`, landed for `dst`, in `dst`'s region (whose owner is `buf`): in place of its
-        array if `x` is all of it, of checksum `got`, else written into its words. The checksum of
-        `x` where it landed."""
+        array if `x` is all of it, of checksum `got` (taken of `x` once it has landed if `got` is
+        None), else written into its words. The checksum of `x` where it landed."""
         if whole:
             buf.array = x
-            return got
+            return got if got is not None else _lanes(checksum(x))
         dtype, x64 = _offsets(buf.array.shape[0])
         with self._writes, x64:
-            buf.array, (summed,) = _write_words(buf.array, x, dtype(dst.offset // 4), x.shape)
+            at = jnp.array([dst.offset // 4], dtype)
+            buf.array, (summed,) = _write_words(buf.array, (x,), at, (x.shape,))
         return _lanes(summed)
 
     def _settle(self, batch_id: int, b: _Batch) -> None:

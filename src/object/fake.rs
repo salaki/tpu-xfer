@@ -14,7 +14,7 @@ use object_store::client::{
 };
 use object_store::ClientOptions;
 
-use super::store::{gcs_client, Counted, HttpOptions};
+use super::store::{gcs_client, Counted, HttpOptions, StoreObjects};
 use super::throttle;
 use super::Objects;
 
@@ -317,10 +317,11 @@ pub fn objects(fake: &Arc<FakeGcs>, prefix: &str, host: usize) -> Objects {
         .with_credentials(Arc::new(tokens))
         .build()
         .unwrap();
-    Objects {
+    StoreObjects {
         store: Arc::new(gcs),
         prefix: prefix.into(),
     }
+    .into()
 }
 
 /// Asserts that each attempt of a request after a throttled one came after a wait of the

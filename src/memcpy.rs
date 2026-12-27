@@ -368,6 +368,7 @@ mod tests {
             id: BatchId(src.id),
             moves: vec![mv(src, 0, dst, 0, dst.len)],
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            deferred: false,
         };
         backend.post(
             batch,

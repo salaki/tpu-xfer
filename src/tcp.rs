@@ -26,6 +26,17 @@
 //! answered `OUT_OF_RANGE` and its stream closed. A server advertises watches in its agent's
 //! metadata (`Peer::arm_watch`); a client asks no server that does not.
 //!
+//! A subscription is a request of no bytes at offset `PUSH_ASK`, framed as a watch: the uuid field
+//! is a count of uuids that follow it, under its token. The server answers with frames, each as a
+//! watch's answer, whenever some of the uuids are armed or refused: each uuid is in exactly one
+//! row, and none is sent again. Once every uuid has had its row the stream serves requests again.
+//! A request for more than `MAX_WATCH` uuids is answered `OUT_OF_RANGE` and its stream closed.
+//!
+//! A request at offset `WARM_ASK` for uuid `WARM_UUID`, under the server's warm-up token (which
+//! its agent's metadata gives), is answered `OK` and as many zero bytes as it asks for, at most
+//! `WARM_REQUEST_BYTES`: a warm-up arm, outside the table of arms, which a client takes to bring
+//! its streams to the server up to speed before a pull's first request.
+//!
 //! A stream opens with the client's hello, `HELLO_BYTES`: the magic `TXFR`, then the client's
 //! wire version ([`crate::WIRE_VERSION`]) as a little-endian u32. A server of that version
 //! answers `OK` and its data addresses: a count byte, then of each address a family byte (4 or 6),
@@ -46,7 +57,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -60,6 +71,16 @@ use crate::backend::{Backend, Batch, BatchId, Completion, MemKind, Pair, Source,
 use crate::sums::CrcTime;
 use crate::topology::{Nic, NicKind};
 use crate::{Error, Sum, WIRE_VERSION};
+
+mod push;
+#[cfg(test)]
+mod read_path_tests;
+mod warm;
+mod window;
+
+use push::ArmsPushed;
+pub use warm::{Warmed, WARM_REQUEST_BYTES};
+use window::PullWindow;
 
 /// A pull's proof that its consumer was given the arm.
 pub type Token = [u8; 16];
@@ -83,9 +104,11 @@ pub(crate) const SUM_ASK: u64 = u64::MAX;
 pub(crate) const SUM_BYTES: usize = 9;
 /// The offset of a request of no bytes that watches the arms of the uuids that follow it.
 pub(crate) const WATCH_ASK: u64 = u64::MAX - 1;
+/// The offset of a request of no bytes that subscribes to the arms of the uuids that follow it.
+pub(crate) const PUSH_ASK: u64 = u64::MAX - 2;
 /// The bytes of a row of a watch's answer: an index, a status and a sum.
 pub(crate) const WATCH_ROW_BYTES: usize = 4 + 1 + SUM_BYTES;
-/// The most uuids a watch asks after.
+/// The most uuids a watch or subscription asks after.
 const MAX_WATCH: u64 = 1 << 20;
 /// The smallest stripe a chunk is cut into: below it a stream's per-request cost dominates.
 pub const MIN_STRIPE_BYTES: usize = 1 << 20;
@@ -234,6 +257,11 @@ struct Table {
     /// under the table's lock. An entry forgets its uuid only while `gone` holds the entry's time
     /// for it: not once the uuid is armed again or has gone again since.
     went: VecDeque<(Instant, u64)>,
+    /// The subscriptions ([`push`]) waiting for each uuid not armed yet, which an arm of the
+    /// uuid, or its going, answers.
+    subs: HashMap<u64, Vec<push::Sub>>,
+    /// The subscriptions made, which gives each its id.
+    subscriptions: u64,
 }
 
 impl Table {
@@ -267,6 +295,7 @@ impl Table {
     fn insert(&mut self, uuid: u64, arm: Arm) -> Option<Arm> {
         self.expire();
         self.gone.remove(&uuid);
+        self.arrived(uuid, &arm);
         self.deadlines.push(Reverse((arm.deadline, uuid)));
         let old = self.live.insert(uuid, arm);
         if self.deadlines.len() > 2 * self.live.len() + DEADLINES_SLACK {
@@ -287,6 +316,7 @@ impl Table {
     fn mark_gone(&mut self, uuid: u64, at: Instant) {
         self.gone.insert(uuid, at);
         self.went.push_back((at, uuid));
+        self.vanished(uuid);
     }
 }
 
@@ -340,6 +370,10 @@ struct Arms {
     /// Told of every new arm.
     armed: Notify,
     sent: ByAddr,
+    /// The token of the server's warm-up arm.
+    warm: Token,
+    /// Bytes of the warm-up arm sent.
+    warmed: AtomicU64,
 }
 
 impl Arms {
@@ -381,15 +415,8 @@ impl Arms {
     fn watch(&self, uuids: &[u64], token: &Token) -> Vec<(u32, Watched)> {
         let table = self.table.lock().unwrap();
         let now = Instant::now();
-        let seen = |uuid: &u64| match table.live.get(uuid) {
-            Some(arm) if same(&arm.token, token) && arm.deadline > now => {
-                Some(Watched::Armed(arm.sum))
-            }
-            Some(_) => Some(Watched::Refused),
-            None => table.gone.contains_key(uuid).then_some(Watched::Refused),
-        };
         (uuids.iter().enumerate())
-            .filter_map(|(k, u)| seen(u).map(|w| (k as u32, w)))
+            .filter_map(|(k, &u)| table.seen(u, token, now).map(|w| (k as u32, w)))
             .collect()
     }
 }
@@ -522,7 +549,10 @@ impl ChunkServer {
             data_addrs.push(on_nic.local_addr()?);
             listeners.push(on_nic);
         }
-        let arms = Arc::new(Arms::default());
+        let arms = Arc::new(Arms {
+            warm: crate::agent::random(),
+            ..Arms::default()
+        });
         let answer: Arc<[u8]> = hello_answer(&data_addrs).into();
         let accepts = (listeners.into_iter())
             .map(|l| {
@@ -645,6 +675,17 @@ impl ChunkServer {
     pub fn sent_by_addr(&self) -> HashMap<IpAddr, u64> {
         self.arms.sent.get()
     }
+
+    /// The token of the server's warm-up arm ([`ChunkClient::warm_up`]).
+    pub fn warm_token(&self) -> Token {
+        self.arms.warm
+    }
+
+    /// Bytes of the warm-up arm sent since the server started, which are not counted in
+    /// [`Self::sent_bytes`].
+    pub fn warmed_bytes(&self) -> u64 {
+        self.arms.warmed.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for ChunkServer {
@@ -692,6 +733,18 @@ async fn serve(mut conn: TcpStream, arms: Arc<Arms>, answer: Arc<[u8]>) {
         let len = u64::from_le_bytes(req[32..40].try_into().unwrap());
         if offset == WATCH_ASK && len == 0 {
             if !answer_watch(&mut conn, &arms, uuid, &token).await {
+                return;
+            }
+            continue;
+        }
+        if offset == PUSH_ASK && len == 0 {
+            if !push::answer_push(&mut conn, &arms, uuid, &token).await {
+                return;
+            }
+            continue;
+        }
+        if offset == warm::WARM_ASK && uuid == warm::WARM_UUID {
+            if !warm::answer_warm(&mut conn, &arms, &token, len).await {
                 return;
             }
             continue;
@@ -752,16 +805,9 @@ async fn serve(mut conn: TcpStream, arms: Arc<Arms>, answer: Arc<[u8]>) {
 /// Answers a watch of `n` uuids under `token` on `conn`, once one of them is armed or refused:
 /// whether `conn` serves further requests.
 async fn answer_watch(conn: &mut TcpStream, arms: &Arms, n: u64, token: &Token) -> bool {
-    if n > MAX_WATCH {
-        let _ = conn.write_all(&[OUT_OF_RANGE]).await;
+    let Some(uuids) = push::read_uuids(conn, n).await else {
         return false;
-    }
-    let mut list = vec![0u8; 8 * n as usize];
-    if conn.read_exact(&mut list).await.is_err() {
-        return false;
-    }
-    let (whole, _) = list.as_chunks::<8>();
-    let uuids: Vec<u64> = whole.iter().map(|b| u64::from_le_bytes(*b)).collect();
+    };
     let rows = loop {
         // Registered before the look at the table, so that an arm made between the two still
         // wakes it.
@@ -779,19 +825,7 @@ async fn answer_watch(conn: &mut TcpStream, arms: &Arms, n: u64, token: &Token) 
             _ = conn.read(&mut probe) => return false,
         }
     };
-    let mut answer = Vec::with_capacity(5 + rows.len() * WATCH_ROW_BYTES);
-    answer.push(OK);
-    answer.extend_from_slice(&(rows.len() as u32).to_le_bytes());
-    for (k, w) in rows {
-        answer.extend_from_slice(&k.to_le_bytes());
-        let (status, sum) = match w {
-            Watched::Armed(sum) => (OK, sum),
-            Watched::Refused => (REFUSED, None),
-        };
-        answer.push(status);
-        answer.extend_from_slice(&sum_bytes(sum));
-    }
-    conn.write_all(&answer).await.is_ok()
+    conn.write_all(&push::watch_frame(&rows)).await.is_ok()
 }
 
 /// Resolves once `stop`, if given, is set; never if its sender goes unset.
@@ -964,8 +998,8 @@ struct Route {
 }
 
 /// The streams to one server: at most `streams` at once carrying stripes, over its routes; and the
-/// streams of the pulls waiting for their arm, one a pull, from `bind` to `addr`, idle ones kept
-/// for the next wait.
+/// streams of the waits for arms, one a wait or subscription ([`push`]), from `bind` to `addr`,
+/// idle ones kept for the next wait.
 struct Peer {
     addr: String,
     bind: Option<IpAddr>,
@@ -980,6 +1014,8 @@ struct Peer {
     crc_time: Arc<CrcTime>,
     permits: Arc<Semaphore>,
     idle_waits: Mutex<Vec<TcpStream>>,
+    /// The bound on the bytes pulled from the server and not landed, if the client has one.
+    window: Option<PullWindow>,
 }
 
 /// A new stream to `addr`, from `bind` if given.
@@ -1151,14 +1187,8 @@ impl Peer {
         conn.read_exact(&mut rows).await?;
         self.idle_waits.lock().unwrap().push(conn);
         let row = |r: &[u8; WATCH_ROW_BYTES]| {
-            let k = u32::from_le_bytes(r[0..4].try_into().unwrap()) as usize;
-            let sum = sum_of_bytes(r[5..].try_into().unwrap());
-            let w = if r[4] == OK {
-                Watched::Armed(sum)
-            } else {
-                Watched::Refused
-            };
-            (k, w)
+            let (k, w) = push::watch_row(r);
+            (k as usize, w)
         };
         let (whole, _) = rows.as_chunks::<WATCH_ROW_BYTES>();
         Ok(whole.iter().map(row).collect())
@@ -1202,8 +1232,8 @@ impl Peer {
 }
 
 /// Pulls chunks from chunk servers, `streams` streams of stripes at most to each and one more for
-/// each pull waiting for its arm, every chunk cut in stripes of at least `MIN_STRIPE_BYTES`, one
-/// per stream. Cheap to clone: the clones share their streams.
+/// each wait for an arm and each batch's subscription to its arms, every chunk cut in stripes of
+/// at least `MIN_STRIPE_BYTES`, one per stream. Cheap to clone: the clones share their streams.
 #[derive(Clone)]
 pub struct ChunkClient {
     streams: usize,
@@ -1212,6 +1242,7 @@ pub struct ChunkClient {
     received: Arc<ByAddr>,
     crc_time: Arc<CrcTime>,
     peers: Arc<Mutex<HashMap<String, Arc<Peer>>>>,
+    window: Option<u64>,
 }
 
 impl ChunkClient {
@@ -1229,6 +1260,7 @@ impl ChunkClient {
             received: Arc::default(),
             crc_time: Arc::default(),
             peers: Arc::default(),
+            window: None,
         }
     }
 
@@ -1242,6 +1274,16 @@ impl ChunkClient {
     /// addresses, the stripes leave from the bind address for the address pulled from.
     pub fn with_nics(mut self, nics: Vec<Nic>) -> Self {
         self.nics = nics.into();
+        self
+    }
+
+    /// The client that has at most `bytes` pulled from one server and not landed, over all its
+    /// pulls: a pull asks the server for the bytes of a part of itself only once the window has
+    /// room for them, and gives the room back once the part has landed. A pull longer than the
+    /// window is pulled in parts of at most the window, one after the other. The window counts
+    /// in whole KiB: `bytes` is at least 1 KiB, rounded down.
+    pub fn with_window(mut self, bytes: u64) -> Self {
+        self.window = Some(bytes);
         self
     }
 
@@ -1273,6 +1315,7 @@ impl ChunkClient {
                     crc_time: self.crc_time.clone(),
                     permits: Arc::new(Semaphore::new(self.streams)),
                     idle_waits: Mutex::default(),
+                    window: self.window.map(PullWindow::new),
                 })
             })
             .clone()
@@ -1339,6 +1382,19 @@ impl ChunkClient {
         self.peer(addr).idle_waits.lock().unwrap().len()
     }
 
+    /// The most bytes held in the window of the pulls from `addr` at once.
+    #[cfg(test)]
+    pub(crate) fn window_peak(&self, addr: &str) -> u64 {
+        self.peer(addr).window.as_ref().expect("a window").peak()
+    }
+
+    /// Subscribes to the arms of `uuids` under `token` at the server `addr`: `ready[k]` of the
+    /// result answers `uuids[k]` once it is armed or refused, or fails if the subscription's
+    /// stream does. The subscription ends, its stream closed, when the result is dropped.
+    pub(crate) fn push_arms(&self, addr: &str, token: Token, uuids: &[u64]) -> ArmsPushed {
+        self.peer(addr).push_arms(token, uuids)
+    }
+
     /// [`Self::armed`], with the sum the arm was armed with, if any, asked of the server.
     pub(crate) async fn armed_sum(
         &self,
@@ -1382,47 +1438,14 @@ impl ChunkClient {
         deadline: Instant,
         stop: impl std::future::Future<Output = ()>,
     ) -> (D, Result<Duration, PullError>) {
-        let pulled = self.pull(addr, uuid, token, at, dest, deadline, stop, false, false);
+        let wait = Arming::Wait { sum: false };
+        let pulled = self.pull(addr, uuid, token, at, dest, deadline, stop, wait, false);
         let (dest, got) = pulled.await;
         (dest, got.map(|p| p.waited))
     }
 
-    /// [`Self::pull_into_or`] that also learns the sum the arm was armed with, if any, asked of
-    /// the server as the pull waits for the arm, and the CRC-32C of the bytes as they landed,
-    /// each stripe's taken as it lands and the stripes' joined in order.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn pull_summed_or<D: Dest>(
-        &self,
-        addr: &str,
-        uuid: u64,
-        token: Token,
-        at: u64,
-        dest: D,
-        deadline: Instant,
-        stop: impl std::future::Future<Output = ()>,
-    ) -> (D, Result<Pulled, PullError>) {
-        self.pull(addr, uuid, token, at, dest, deadline, stop, true, true)
-            .await
-    }
-
-    /// [`Self::pull_summed_or`] that takes no CRC-32C of the bytes.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn pull_armed_or<D: Dest>(
-        &self,
-        addr: &str,
-        uuid: u64,
-        token: Token,
-        at: u64,
-        dest: D,
-        deadline: Instant,
-        stop: impl std::future::Future<Output = ()>,
-    ) -> (D, Result<Pulled, PullError>) {
-        self.pull(addr, uuid, token, at, dest, deadline, stop, true, false)
-            .await
-    }
-
-    /// [`Self::pull_into_or`] that, if `summed`, asks for the arm's sum ([`Peer::armed`]), and
-    /// if `crc`, takes the bytes' CRC-32C, as [`Self::pull_summed_or`] does.
+    /// [`Self::pull_into_or`] that learns of its arm as `arming` says, and if `crc`, takes the
+    /// bytes' CRC-32C: each stripe's as it lands, and the stripes' joined in order.
     #[allow(clippy::too_many_arguments)]
     async fn pull<D: Dest>(
         &self,
@@ -1433,7 +1456,7 @@ impl ChunkClient {
         mut dest: D,
         deadline: Instant,
         stop: impl std::future::Future<Output = ()>,
-        summed: bool,
+        arming: Arming,
         crc: bool,
     ) -> (D, Result<Pulled, PullError>) {
         let peer = self.peer(addr);
@@ -1444,51 +1467,74 @@ impl ChunkClient {
             let bytes = unsafe { (*shared.0.get()).bytes() };
             (bytes.as_mut_ptr() as usize, bytes.len())
         };
-        let stripe = len.div_ceil(self.streams).max(MIN_STRIPE_BYTES);
+        // The pull's parts: the whole of it, or with a window, as many bytes as the window holds
+        // at most, one part at a time.
+        let part = peer
+            .window
+            .as_ref()
+            .map_or(len, |w| len.min(w.most() as usize));
         let mut tasks: Vec<JoinHandle<_>> = Vec::new();
+        let mut sizes: Vec<usize> = Vec::new();
         let mut awaited = 0;
         let pull = async {
             let asked = Instant::now();
-            let sum = peer.armed(uuid, &token, summed).await?;
+            let sum = match arming {
+                Arming::Wait { sum } => peer.armed(uuid, &token, sum).await?,
+                Arming::Known(sum) => sum,
+            };
             let waited = asked.elapsed();
             let routes = peer.routes().len();
             let on_node = |n| peer.routes().iter().position(|r| r.node == Some(n));
             let first = (node.and_then(on_node))
                 .unwrap_or_else(|| peer.turn.fetch_add(1, Ordering::Relaxed) % routes);
-            for (k, offset) in (0..len).step_by(stripe).enumerate() {
-                let route = (first + k) % routes;
-                // Taken here, in the chunk's order, so that a chunk's stripes take the streams
-                // together, as one chunk at a time, and each chunk lands as soon as it can.
-                let permit = peer
-                    .permits
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .expect("never closed");
-                let (peer, shared) = (peer.clone(), shared.clone());
-                let n = stripe.min(len - offset);
-                tasks.push(tokio::spawn(async move {
-                    // SAFETY: the stripes' ranges are disjoint parts of the destination, which
-                    // `shared` keeps alive while this task lives.
-                    let part =
-                        unsafe { std::slice::from_raw_parts_mut((base + offset) as *mut u8, n) };
-                    let from = at + offset as u64;
-                    let got = (peer.stripe(route, uuid, &token, from, part, permit, crc)).await;
-                    drop(shared);
-                    got
-                }));
-            }
-            let mut crcs = Vec::with_capacity(tasks.len());
-            let mut received = Vec::with_capacity(tasks.len());
-            for (k, task) in tasks.iter_mut().enumerate() {
-                let got = task
-                    .await
-                    .expect("a stripe's task neither panics nor is aborted here");
-                awaited += 1;
-                let n = stripe.min(len - k * stripe);
-                let (local, c) = got?;
-                crcs.push((n, c));
-                received.push((local, n as u64));
+            let mut crcs = Vec::new();
+            let mut received = Vec::new();
+            for start in (0..len).step_by(part.max(1)) {
+                let in_part = part.min(len - start);
+                // Reserved before the server is asked for a byte of the part, and held until the
+                // part has landed.
+                let _held = match &peer.window {
+                    Some(w) => Some(w.reserve(in_part as u64).await),
+                    None => None,
+                };
+                let stripe = in_part.div_ceil(self.streams).max(MIN_STRIPE_BYTES);
+                for (k, offset) in (0..in_part).step_by(stripe).enumerate() {
+                    let route = (first + k) % routes;
+                    // Taken here, in the chunk's order, so that a chunk's stripes take the
+                    // streams together, as one chunk at a time, and each chunk lands as soon as it
+                    // can.
+                    let permit = peer
+                        .permits
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .expect("never closed");
+                    let (peer, shared) = (peer.clone(), shared.clone());
+                    let n = stripe.min(in_part - offset);
+                    let offset = start + offset;
+                    sizes.push(n);
+                    tasks.push(tokio::spawn(async move {
+                        // SAFETY: the stripes' ranges are disjoint parts of the destination, which
+                        // `shared` keeps alive while this task lives.
+                        let part = unsafe {
+                            std::slice::from_raw_parts_mut((base + offset) as *mut u8, n)
+                        };
+                        let from = at + offset as u64;
+                        let got = (peer.stripe(route, uuid, &token, from, part, permit, crc)).await;
+                        drop(shared);
+                        got
+                    }));
+                }
+                for task in &mut tasks[awaited..] {
+                    let got = task
+                        .await
+                        .expect("a stripe's task neither panics nor is aborted here");
+                    let n = sizes[awaited];
+                    awaited += 1;
+                    let (local, c) = got?;
+                    crcs.push((n, c));
+                    received.push((local, n as u64));
+                }
             }
             let crc = crc.then(|| {
                 let parts = crcs.into_iter().map(|(n, c)| (n, c.expect("summed")));
@@ -1520,9 +1566,16 @@ impl ChunkClient {
     }
 }
 
-/// What a pull learned: how long it waited for its arm, and of one that asked for them
-/// ([`ChunkClient::pull_summed_or`]), the sum the arm was armed with, if any, and the CRC-32C of
-/// the bytes as they landed, of a pull that took it.
+/// How a pull learns that its arm is at the server.
+enum Arming {
+    /// It waits for the arm on a stream of its own, and asks for the arm's sum if `sum`.
+    Wait { sum: bool },
+    /// The arm is there already, armed with this sum, as a subscription ([`push`]) learned.
+    Known(Option<Sum>),
+}
+
+/// What a pull learned: how long it waited for its arm, the sum the arm was armed with, if it
+/// learned one, and the CRC-32C of the bytes as they landed, of a pull that took it.
 pub(crate) struct Pulled {
     pub(crate) waited: Duration,
     pub(crate) armed: Option<Sum>,
@@ -1558,7 +1611,9 @@ impl Dest for SpanDest {
 }
 
 /// The `tcp` backend: reads of a peer's arms into this process's host memory, each move a pull
-/// of one arm or a part of it, that reports the CRC-32C of the bytes it landed if `crc`.
+/// of one arm or a part of it, that reports the CRC-32C of the bytes it landed if `crc`. A batch's
+/// moves are pulled as their arms are made, in whatever order they come: a batch learns of them
+/// from one subscription to each server's arms, and no move waits holding a stream.
 pub struct TcpBackend {
     client: ChunkClient,
     crc: bool,
@@ -1612,10 +1667,9 @@ impl Backend for TcpBackend {
         // Posted on the task of the request whose batch it is, if any.
         let by_addr = REQUEST_BYTES_BY_ADDR.try_with(Arc::clone).ok();
         tokio::spawn(async move {
-            let pulls = batch.moves.into_iter().enumerate().map(|(k, m)| {
-                let mut stopped = stopped.clone();
-                let (client, done, by_addr) = (&client, &done, &by_addr);
-                async move {
+            let (id, deadline) = (batch.id, batch.deadline);
+            let moves: Vec<_> = (batch.moves.into_iter())
+                .map(|m| {
                     let Source::Remote {
                         addr,
                         uuid,
@@ -1626,40 +1680,79 @@ impl Backend for TcpBackend {
                     else {
                         unreachable!("a tcp move reads a peer's arm")
                     };
-                    let len = m.dst.len();
-                    let stop = async move {
-                        let _ = stopped.wait_for(|s| *s).await;
-                    };
-                    let dest = SpanDest(m.dst);
-                    let deadline = batch.deadline;
-                    let (_, got) = if crc {
-                        client
-                            .pull_summed_or(&addr, uuid, token, at, dest, deadline, stop)
-                            .await
-                    } else {
-                        client
-                            .pull_armed_or(&addr, uuid, token, at, dest, deadline, stop)
-                            .await
-                    };
-                    let pulled = got?;
-                    if let Some(sum) = pulled.armed {
-                        done.armed_sum(k, sum);
-                    }
-                    if let Some(crc) = pulled.crc {
-                        done.summed(k, crc);
-                    }
-                    if let Some(by_addr) = by_addr {
-                        for (local, n) in pulled.received {
-                            by_addr.add(local, n);
-                        }
-                    }
-                    done.landed(len);
-                    Ok::<(), PullError>(())
+                    (addr, uuid, token, at, SpanDest(m.dst))
+                })
+                .collect();
+            // One subscription for each server and token learns of the arms of the batch's moves
+            // on it as they are made, and each move is pulled once its arm is: no wait holds a
+            // stream while its arm is not there, whatever order the arms come in.
+            let mut ready: Vec<_> = moves.iter().map(|_| None).collect();
+            let mut watches = Vec::new();
+            let mut by_server: HashMap<(&str, Token), Vec<usize>> = HashMap::new();
+            for (k, (addr, _, token, ..)) in moves.iter().enumerate() {
+                by_server
+                    .entry((addr.as_str(), *token))
+                    .or_default()
+                    .push(k);
+            }
+            for ((addr, token), ks) in by_server {
+                let uuids: Vec<u64> = ks.iter().map(|&k| moves[k].1).collect();
+                let mut pushed = client.push_arms(addr, token, &uuids);
+                for (k, r) in ks.into_iter().zip(std::mem::take(&mut pushed.ready)) {
+                    ready[k] = Some(r);
                 }
-            });
+                watches.push(pushed);
+            }
+            let pulls = moves
+                .into_iter()
+                .zip(ready)
+                .enumerate()
+                .map(|(k, (m, ready))| {
+                    let mut stopped = stopped.clone();
+                    let (client, done, by_addr) = (&client, &done, &by_addr);
+                    async move {
+                        let (addr, uuid, token, at, dest) = m;
+                        let len = dest.0.len();
+                        let ready = ready.expect("every move's arm is subscribed to");
+                        let stop = async move {
+                            let _ = stopped.wait_for(|s| *s).await;
+                        };
+                        tokio::pin!(stop);
+                        let armed = tokio::select! {
+                            r = tokio::time::timeout_at(deadline, ready) => match r {
+                                Ok(got) => got.expect("a subscription answers each arm"),
+                                Err(_) => Err(PullError::Deadline),
+                            },
+                            () = &mut stop => Err(PullError::Stopped),
+                        };
+                        let sum = match armed? {
+                            Watched::Armed(sum) => sum,
+                            Watched::Refused => return Err(PullError::Refused),
+                        };
+                        let arming = Arming::Known(sum);
+                        let pulled = client
+                            .pull(&addr, uuid, token, at, dest, deadline, stop, arming, crc)
+                            .await;
+                        let pulled = pulled.1?;
+                        if let Some(sum) = pulled.armed {
+                            done.armed_sum(k, sum);
+                        }
+                        if let Some(crc) = pulled.crc {
+                            done.summed(k, crc);
+                        }
+                        if let Some(by_addr) = by_addr {
+                            for (local, n) in pulled.received {
+                                by_addr.add(local, n);
+                            }
+                        }
+                        done.landed(len);
+                        Ok::<(), PullError>(())
+                    }
+                });
             let got = futures::future::join_all(pulls).await;
+            drop(watches);
             let first_error = got.into_iter().find_map(Result::err);
-            stops.lock().unwrap().remove(&batch.id);
+            stops.lock().unwrap().remove(&id);
             done.done(first_error.map_or(Ok(()), |e| Err(e.into())));
         });
     }
@@ -1682,6 +1775,22 @@ mod tests {
 
     fn lent(v: Vec<u8>) -> Lent {
         Arc::new(v)
+    }
+
+    /// A pull of `uuid` that waits for its arm, asks for the arm's sum and takes the CRC-32C of
+    /// the bytes.
+    async fn pull_summed(
+        client: &ChunkClient,
+        addr: &str,
+        uuid: u64,
+        token: Token,
+        dest: Vec<u8>,
+    ) -> (Vec<u8>, Result<Pulled, PullError>) {
+        let never = std::future::pending();
+        let wait = Arming::Wait { sum: true };
+        let deadline = after(30.0);
+        let pulled = client.pull(addr, uuid, token, 0, dest, deadline, never, wait, true);
+        pulled.await
     }
 
     /// Arms `bytes` under `uuid` with a fresh random token; returns it.
@@ -2239,9 +2348,7 @@ mod tests {
         ask(&mut conn, 3, &token, 0, 0).await.unwrap();
         // Nothing was taken, and a pull learns the arm's sum.
         let client = ChunkClient::new(2);
-        let never = std::future::pending();
-        let pulled = client.pull_summed_or(&addr, 1, token, 0, vec![0u8; 10], after(30.0), never);
-        let (got, r) = pulled.await;
+        let (got, r) = pull_summed(&client, &addr, 1, token, vec![0u8; 10]).await;
         assert_eq!((got, r.unwrap().armed), (vec![7; 10], Some(Sum::Crc32c(9))));
         // A server that keeps no sums answers out of range once the arm is there: no sum.
         let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2314,10 +2421,7 @@ mod tests {
                 let want = bytes(n, (10 * streams + k) as u64);
                 let uuid = (100 * streams + k) as u64;
                 let token = arm(&server, uuid, lent(want.clone()), after(30.0));
-                let never = std::future::pending();
-                let dest = vec![0u8; n];
-                let pulled = client.pull_summed_or(&addr, uuid, token, 0, dest, after(30.0), never);
-                let (got, r) = pulled.await;
+                let (got, r) = pull_summed(&client, &addr, uuid, token, vec![0u8; n]).await;
                 let what = format!("{streams} streams, {n} bytes");
                 assert!(got == want, "{what}");
                 assert_eq!(r.unwrap().crc, Some(crc32c::crc32c(&want)), "{what}");

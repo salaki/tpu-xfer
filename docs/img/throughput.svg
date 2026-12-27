@@ -1,0 +1,363 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="1469" viewBox="0 0 900 1469" font-family="system-ui, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="title desc">
+<title id="title">tpu-xfer against its same-job baseline in GB/s, TPU v5p-16, two hosts, one NIC each</title>
+<desc id="desc">Paired horizontal bars, one pair for each pair of memory kinds, in three panels with their own scales: host memory and HBM, across hosts and GCS reads, and disk and GCS writes. The upper bar of each pair is tpu-xfer, the lower is its same-job baseline, and each bar carries its rate in GB/s.</desc>
+<rect x="0.5" y="0.5" width="899" height="1468" rx="8" fill="#fcfcfb" stroke="#c3c2b7"/>
+<text x="24.0" y="34.0" font-size="18" fill="#0b0b0b" font-weight="600">tpu-xfer against its same-job baseline, in GB/s</text>
+<text x="24.0" y="56.0" font-size="12.5" fill="#52514e">Median of 3 timed rounds on TPU v5p-16, two hosts, one NIC each; rates on host 0.</text>
+<text x="24.0" y="73.0" font-size="12.5" fill="#52514e">Measured 16 December 2026 and 20 December 2026.</text>
+<text x="24.0" y="90.0" font-size="12.5" fill="#52514e">Each panel has its own scale: read the axis of the panel.</text>
+<rect x="24.0" y="123.0" width="12.0" height="12.0" rx="2" fill="#2a78d6"/>
+<text x="42.0" y="133.0" font-size="12" fill="#52514e">tpu-xfer</text>
+<rect x="110.0" y="123.0" width="12.0" height="12.0" rx="2" fill="#eb6834"/>
+<text x="128.0" y="133.0" font-size="12" fill="#52514e">Same-job baseline, named under each pair</text>
+<text x="24.0" y="173.0" font-size="14" fill="#0b0b0b" font-weight="600">Host memory and HBM</text>
+<line x1="344.0" y1="187.0" x2="344.0" y2="493.0" stroke="#c3c2b7" stroke-width="1"/>
+<text x="344.0" y="508.0" font-size="11" fill="#52514e" text-anchor="middle">0</text>
+<line x1="411.1" y1="187.0" x2="411.1" y2="493.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="411.1" y="508.0" font-size="11" fill="#52514e" text-anchor="middle">20</text>
+<line x1="478.3" y1="187.0" x2="478.3" y2="493.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="478.3" y="508.0" font-size="11" fill="#52514e" text-anchor="middle">40</text>
+<line x1="545.4" y1="187.0" x2="545.4" y2="493.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="545.4" y="508.0" font-size="11" fill="#52514e" text-anchor="middle">60</text>
+<line x1="612.6" y1="187.0" x2="612.6" y2="493.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="612.6" y="508.0" font-size="11" fill="#52514e" text-anchor="middle">80</text>
+<line x1="679.7" y1="187.0" x2="679.7" y2="493.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="679.7" y="508.0" font-size="11" fill="#52514e" text-anchor="middle">100</text>
+<line x1="746.9" y1="187.0" x2="746.9" y2="493.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="746.9" y="508.0" font-size="11" fill="#52514e" text-anchor="middle">120</text>
+<line x1="814.0" y1="187.0" x2="814.0" y2="493.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="814.0" y="508.0" font-size="11" fill="#52514e" text-anchor="middle">140</text>
+<text x="579.0" y="525.0" font-size="11" fill="#52514e" text-anchor="middle">GB/s, higher is better</text>
+<g>
+<title>pinned → HBM: tpu-xfer 111.0 GB/s; jax.device_put loop 116.1 GB/s; ratio 0.956x</title>
+<rect x="24.0" y="187.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="201.0" font-size="12" fill="#0b0b0b" text-anchor="end">pinned → HBM</text>
+<text x="330.0" y="214.0" font-size="10.5" fill="#52514e" text-anchor="end">vs jax.device_put loop</text>
+<path d="M 344.0 192.0 h 368.6 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -368.6 z" fill="#2a78d6"/>
+<text x="722.6" y="200.0" font-size="11" fill="#0b0b0b">111.0</text>
+<path d="M 344.0 203.0 h 385.8 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -385.8 z" fill="#eb6834"/>
+<text x="739.8" y="211.0" font-size="11" fill="#0b0b0b">116.1</text>
+</g>
+<g>
+<title>HBM → pinned: tpu-xfer 106.7 GB/s; jax.device_put loop 109.6 GB/s; ratio 0.974x</title>
+<rect x="24.0" y="221.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="235.0" font-size="12" fill="#0b0b0b" text-anchor="end">HBM → pinned</text>
+<text x="330.0" y="248.0" font-size="10.5" fill="#52514e" text-anchor="end">vs jax.device_put loop</text>
+<path d="M 344.0 226.0 h 354.2 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -354.2 z" fill="#2a78d6"/>
+<text x="708.2" y="234.0" font-size="11" fill="#0b0b0b">106.7</text>
+<path d="M 344.0 237.0 h 363.9 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -363.9 z" fill="#eb6834"/>
+<text x="717.9" y="245.0" font-size="11" fill="#0b0b0b">109.6</text>
+</g>
+<g>
+<title>pageable → HBM: tpu-xfer 82.7 GB/s; jax.device_put loop 116.1 GB/s; ratio 0.713x</title>
+<rect x="24.0" y="255.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="269.0" font-size="12" fill="#0b0b0b" text-anchor="end">pageable → HBM</text>
+<text x="330.0" y="282.0" font-size="10.5" fill="#52514e" text-anchor="end">vs jax.device_put loop</text>
+<path d="M 344.0 260.0 h 273.6 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -273.6 z" fill="#2a78d6"/>
+<text x="627.6" y="268.0" font-size="11" fill="#0b0b0b">82.7</text>
+<path d="M 344.0 271.0 h 385.8 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -385.8 z" fill="#eb6834"/>
+<text x="739.8" y="279.0" font-size="11" fill="#0b0b0b">116.1</text>
+</g>
+<g>
+<title>pageable → HBM, from a buffer just written: tpu-xfer 82.7 GB/s; jax.device_put loop 116.1 GB/s; ratio 0.712x</title>
+<rect x="24.0" y="289.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="303.0" font-size="12" fill="#0b0b0b" text-anchor="end">pageable → HBM, from a buffer just written</text>
+<text x="330.0" y="316.0" font-size="10.5" fill="#52514e" text-anchor="end">vs jax.device_put loop</text>
+<path d="M 344.0 294.0 h 273.6 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -273.6 z" fill="#2a78d6"/>
+<text x="627.6" y="302.0" font-size="11" fill="#0b0b0b">82.7</text>
+<path d="M 344.0 305.0 h 385.8 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -385.8 z" fill="#eb6834"/>
+<text x="739.8" y="313.0" font-size="11" fill="#0b0b0b">116.1</text>
+</g>
+<g>
+<title>HBM → pageable: tpu-xfer 66.0 GB/s; jax.device_put loop 109.6 GB/s; ratio 0.604x</title>
+<rect x="24.0" y="323.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="337.0" font-size="12" fill="#0b0b0b" text-anchor="end">HBM → pageable</text>
+<text x="330.0" y="350.0" font-size="10.5" fill="#52514e" text-anchor="end">vs jax.device_put loop</text>
+<path d="M 344.0 328.0 h 217.6 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -217.6 z" fill="#2a78d6"/>
+<text x="571.6" y="336.0" font-size="11" fill="#0b0b0b">66.0</text>
+<path d="M 344.0 339.0 h 363.9 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -363.9 z" fill="#eb6834"/>
+<text x="717.9" y="347.0" font-size="11" fill="#0b0b0b">109.6</text>
+</g>
+<g>
+<title>pageable → pinned: tpu-xfer 88.3 GB/s; node-local copy, 24 threads 91.4 GB/s; ratio 0.969x</title>
+<rect x="24.0" y="357.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="371.0" font-size="12" fill="#0b0b0b" text-anchor="end">pageable → pinned</text>
+<text x="330.0" y="384.0" font-size="10.5" fill="#52514e" text-anchor="end">vs node-local copy, 24 threads</text>
+<path d="M 344.0 362.0 h 292.4 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -292.4 z" fill="#2a78d6"/>
+<text x="646.4" y="370.0" font-size="11" fill="#0b0b0b">88.3</text>
+<path d="M 344.0 373.0 h 302.8 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -302.8 z" fill="#eb6834"/>
+<text x="656.8" y="381.0" font-size="11" fill="#0b0b0b">91.4</text>
+</g>
+<g>
+<title>pinned → pageable: tpu-xfer 88.2 GB/s; node-local copy 91.3 GB/s; ratio 0.966x</title>
+<rect x="24.0" y="391.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="405.0" font-size="12" fill="#0b0b0b" text-anchor="end">pinned → pageable</text>
+<text x="330.0" y="418.0" font-size="10.5" fill="#52514e" text-anchor="end">vs node-local copy</text>
+<path d="M 344.0 396.0 h 292.1 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -292.1 z" fill="#2a78d6"/>
+<text x="646.1" y="404.0" font-size="11" fill="#0b0b0b">88.2</text>
+<path d="M 344.0 407.0 h 302.5 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -302.5 z" fill="#eb6834"/>
+<text x="656.5" y="415.0" font-size="11" fill="#0b0b0b">91.3</text>
+</g>
+<g>
+<title>pinned → pinned: tpu-xfer 88.9 GB/s; node-local copy 91.6 GB/s; ratio 0.967x</title>
+<rect x="24.0" y="425.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="439.0" font-size="12" fill="#0b0b0b" text-anchor="end">pinned → pinned</text>
+<text x="330.0" y="452.0" font-size="10.5" fill="#52514e" text-anchor="end">vs node-local copy</text>
+<path d="M 344.0 430.0 h 294.5 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -294.5 z" fill="#2a78d6"/>
+<text x="648.5" y="438.0" font-size="11" fill="#0b0b0b">88.9</text>
+<path d="M 344.0 441.0 h 303.5 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -303.5 z" fill="#eb6834"/>
+<text x="657.5" y="449.0" font-size="11" fill="#0b0b0b">91.6</text>
+</g>
+<g>
+<title>pageable → pageable: tpu-xfer 89.0 GB/s; node-local copy 90.7 GB/s; ratio 0.981x</title>
+<rect x="24.0" y="459.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="473.0" font-size="12" fill="#0b0b0b" text-anchor="end">pageable → pageable</text>
+<text x="330.0" y="486.0" font-size="10.5" fill="#52514e" text-anchor="end">vs node-local copy</text>
+<path d="M 344.0 464.0 h 294.8 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -294.8 z" fill="#2a78d6"/>
+<text x="648.8" y="472.0" font-size="11" fill="#0b0b0b">89.0</text>
+<path d="M 344.0 475.0 h 300.5 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -300.5 z" fill="#eb6834"/>
+<text x="654.5" y="483.0" font-size="11" fill="#0b0b0b">90.7</text>
+</g>
+<text x="24.0" y="559.0" font-size="14" fill="#0b0b0b" font-weight="600">Across hosts and GCS reads</text>
+<line x1="344.0" y1="573.0" x2="344.0" y2="879.0" stroke="#c3c2b7" stroke-width="1"/>
+<text x="344.0" y="894.0" font-size="11" fill="#52514e" text-anchor="middle">0</text>
+<line x1="438.0" y1="573.0" x2="438.0" y2="879.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="438.0" y="894.0" font-size="11" fill="#52514e" text-anchor="middle">5</text>
+<line x1="532.0" y1="573.0" x2="532.0" y2="879.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="532.0" y="894.0" font-size="11" fill="#52514e" text-anchor="middle">10</text>
+<line x1="626.0" y1="573.0" x2="626.0" y2="879.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="626.0" y="894.0" font-size="11" fill="#52514e" text-anchor="middle">15</text>
+<line x1="720.0" y1="573.0" x2="720.0" y2="879.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="720.0" y="894.0" font-size="11" fill="#52514e" text-anchor="middle">20</text>
+<line x1="814.0" y1="573.0" x2="814.0" y2="879.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="814.0" y="894.0" font-size="11" fill="#52514e" text-anchor="middle">25</text>
+<text x="579.0" y="911.0" font-size="11" fill="#52514e" text-anchor="middle">GB/s, higher is better</text>
+<g>
+<title>GCS → HBM: tpu-xfer 4.53 GB/s; ranged GETs 10.90 GB/s; ratio 0.416x</title>
+<rect x="24.0" y="573.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="587.0" font-size="12" fill="#0b0b0b" text-anchor="end">GCS → HBM</text>
+<text x="330.0" y="600.0" font-size="10.5" fill="#52514e" text-anchor="end">vs ranged GETs</text>
+<path d="M 344.0 578.0 h 81.2 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -81.2 z" fill="#2a78d6"/>
+<text x="435.2" y="586.0" font-size="11" fill="#0b0b0b">4.53</text>
+<path d="M 344.0 589.0 h 200.9 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -200.9 z" fill="#eb6834"/>
+<text x="554.9" y="597.0" font-size="11" fill="#0b0b0b">10.90</text>
+</g>
+<g>
+<title>GCS → pinned: tpu-xfer 9.16 GB/s; ranged GETs 10.90 GB/s; ratio 0.985x</title>
+<rect x="24.0" y="607.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="621.0" font-size="12" fill="#0b0b0b" text-anchor="end">GCS → pinned</text>
+<text x="330.0" y="634.0" font-size="10.5" fill="#52514e" text-anchor="end">vs ranged GETs</text>
+<path d="M 344.0 612.0 h 168.2 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -168.2 z" fill="#2a78d6"/>
+<text x="522.2" y="620.0" font-size="11" fill="#0b0b0b">9.16</text>
+<path d="M 344.0 623.0 h 200.9 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -200.9 z" fill="#eb6834"/>
+<text x="554.9" y="631.0" font-size="11" fill="#0b0b0b">10.90</text>
+</g>
+<g>
+<title>GCS → pageable: tpu-xfer 9.48 GB/s; ranged GETs 10.90 GB/s; ratio 0.968x</title>
+<rect x="24.0" y="641.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="655.0" font-size="12" fill="#0b0b0b" text-anchor="end">GCS → pageable</text>
+<text x="330.0" y="668.0" font-size="10.5" fill="#52514e" text-anchor="end">vs ranged GETs</text>
+<path d="M 344.0 646.0 h 174.2 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -174.2 z" fill="#2a78d6"/>
+<text x="528.2" y="654.0" font-size="11" fill="#0b0b0b">9.48</text>
+<path d="M 344.0 657.0 h 200.9 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -200.9 z" fill="#eb6834"/>
+<text x="554.9" y="665.0" font-size="11" fill="#0b0b0b">10.90</text>
+</g>
+<g>
+<title>peer host → pinned: tpu-xfer 18.9 GB/s; plain TCP 18.1 GB/s; ratio 1.025x</title>
+<rect x="24.0" y="675.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="689.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer host → pinned</text>
+<text x="330.0" y="702.0" font-size="10.5" fill="#52514e" text-anchor="end">vs plain TCP</text>
+<path d="M 344.0 680.0 h 351.3 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -351.3 z" fill="#2a78d6"/>
+<text x="705.3" y="688.0" font-size="11" fill="#0b0b0b">18.9</text>
+<path d="M 344.0 691.0 h 336.3 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -336.3 z" fill="#eb6834"/>
+<text x="690.3" y="699.0" font-size="11" fill="#0b0b0b">18.1</text>
+</g>
+<g>
+<title>peer host → pageable: tpu-xfer 21.2 GB/s; plain TCP 18.1 GB/s; ratio 1.105x</title>
+<rect x="24.0" y="709.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="723.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer host → pageable</text>
+<text x="330.0" y="736.0" font-size="10.5" fill="#52514e" text-anchor="end">vs plain TCP</text>
+<path d="M 344.0 714.0 h 394.6 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -394.6 z" fill="#2a78d6"/>
+<text x="748.6" y="722.0" font-size="11" fill="#0b0b0b">21.2</text>
+<path d="M 344.0 725.0 h 336.3 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -336.3 z" fill="#eb6834"/>
+<text x="690.3" y="733.0" font-size="11" fill="#0b0b0b">18.1</text>
+</g>
+<g>
+<title>peer host → HBM: tpu-xfer 21.0 GB/s; plain TCP 18.4 GB/s; ratio 1.15x</title>
+<rect x="24.0" y="743.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="757.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer host → HBM</text>
+<text x="330.0" y="770.0" font-size="10.5" fill="#52514e" text-anchor="end">vs plain TCP</text>
+<path d="M 344.0 748.0 h 390.8 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -390.8 z" fill="#2a78d6"/>
+<text x="744.8" y="756.0" font-size="11" fill="#0b0b0b">21.0</text>
+<path d="M 344.0 759.0 h 341.9 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -341.9 z" fill="#eb6834"/>
+<text x="695.9" y="767.0" font-size="11" fill="#0b0b0b">18.4</text>
+</g>
+<g>
+<title>peer HBM → pinned: tpu-xfer 21.5 GB/s; plain TCP 18.4 GB/s; ratio 1.164x</title>
+<rect x="24.0" y="777.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="791.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer HBM → pinned</text>
+<text x="330.0" y="804.0" font-size="10.5" fill="#52514e" text-anchor="end">vs plain TCP</text>
+<path d="M 344.0 782.0 h 400.2 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -400.2 z" fill="#2a78d6"/>
+<text x="754.2" y="790.0" font-size="11" fill="#0b0b0b">21.5</text>
+<path d="M 344.0 793.0 h 341.9 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -341.9 z" fill="#eb6834"/>
+<text x="695.9" y="801.0" font-size="11" fill="#0b0b0b">18.4</text>
+</g>
+<g>
+<title>peer HBM → pageable: tpu-xfer 21.2 GB/s; plain TCP 18.1 GB/s; ratio 1.107x</title>
+<rect x="24.0" y="811.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="825.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer HBM → pageable</text>
+<text x="330.0" y="838.0" font-size="10.5" fill="#52514e" text-anchor="end">vs plain TCP</text>
+<path d="M 344.0 816.0 h 394.6 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -394.6 z" fill="#2a78d6"/>
+<text x="748.6" y="824.0" font-size="11" fill="#0b0b0b">21.2</text>
+<path d="M 344.0 827.0 h 336.3 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -336.3 z" fill="#eb6834"/>
+<text x="690.3" y="835.0" font-size="11" fill="#0b0b0b">18.1</text>
+</g>
+<g>
+<title>peer HBM → HBM: tpu-xfer 21.0 GB/s; plain TCP 18.4 GB/s; ratio 1.144x</title>
+<rect x="24.0" y="845.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="859.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer HBM → HBM</text>
+<text x="330.0" y="872.0" font-size="10.5" fill="#52514e" text-anchor="end">vs plain TCP</text>
+<path d="M 344.0 850.0 h 390.8 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -390.8 z" fill="#2a78d6"/>
+<text x="744.8" y="858.0" font-size="11" fill="#0b0b0b">21.0</text>
+<path d="M 344.0 861.0 h 341.9 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -341.9 z" fill="#eb6834"/>
+<text x="695.9" y="869.0" font-size="11" fill="#0b0b0b">18.4</text>
+</g>
+<text x="24.0" y="945.0" font-size="14" fill="#0b0b0b" font-weight="600">Disk and GCS writes</text>
+<line x1="344.0" y1="959.0" x2="344.0" y2="1367.0" stroke="#c3c2b7" stroke-width="1"/>
+<text x="344.0" y="1382.0" font-size="11" fill="#52514e" text-anchor="middle">0</text>
+<line x1="422.3" y1="959.0" x2="422.3" y2="1367.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="422.3" y="1382.0" font-size="11" fill="#52514e" text-anchor="middle">0.2</text>
+<line x1="500.7" y1="959.0" x2="500.7" y2="1367.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="500.7" y="1382.0" font-size="11" fill="#52514e" text-anchor="middle">0.4</text>
+<line x1="579.0" y1="959.0" x2="579.0" y2="1367.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="579.0" y="1382.0" font-size="11" fill="#52514e" text-anchor="middle">0.6</text>
+<line x1="657.3" y1="959.0" x2="657.3" y2="1367.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="657.3" y="1382.0" font-size="11" fill="#52514e" text-anchor="middle">0.8</text>
+<line x1="735.7" y1="959.0" x2="735.7" y2="1367.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="735.7" y="1382.0" font-size="11" fill="#52514e" text-anchor="middle">1</text>
+<line x1="814.0" y1="959.0" x2="814.0" y2="1367.0" stroke="#e1e0d9" stroke-width="1"/>
+<text x="814.0" y="1382.0" font-size="11" fill="#52514e" text-anchor="middle">1.2</text>
+<text x="579.0" y="1399.0" font-size="11" fill="#52514e" text-anchor="middle">GB/s, higher is better</text>
+<g>
+<title>disk → HBM: tpu-xfer 0.183 GB/s; O_DIRECT reads 0.183 GB/s; ratio 1.0x</title>
+<rect x="24.0" y="959.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="973.0" font-size="12" fill="#0b0b0b" text-anchor="end">disk → HBM</text>
+<text x="330.0" y="986.0" font-size="10.5" fill="#52514e" text-anchor="end">vs O_DIRECT reads</text>
+<path d="M 344.0 964.0 h 67.7 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -67.7 z" fill="#2a78d6"/>
+<text x="421.7" y="972.0" font-size="11" fill="#0b0b0b">0.183</text>
+<path d="M 344.0 975.0 h 67.7 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -67.7 z" fill="#eb6834"/>
+<text x="421.7" y="983.0" font-size="11" fill="#0b0b0b">0.183</text>
+</g>
+<g>
+<title>disk → pinned: tpu-xfer 0.183 GB/s; O_DIRECT reads 0.183 GB/s; ratio 1.0x</title>
+<rect x="24.0" y="993.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="1007.0" font-size="12" fill="#0b0b0b" text-anchor="end">disk → pinned</text>
+<text x="330.0" y="1020.0" font-size="10.5" fill="#52514e" text-anchor="end">vs O_DIRECT reads</text>
+<path d="M 344.0 998.0 h 67.7 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -67.7 z" fill="#2a78d6"/>
+<text x="421.7" y="1006.0" font-size="11" fill="#0b0b0b">0.183</text>
+<path d="M 344.0 1009.0 h 67.7 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -67.7 z" fill="#eb6834"/>
+<text x="421.7" y="1017.0" font-size="11" fill="#0b0b0b">0.183</text>
+</g>
+<g>
+<title>pinned → disk: tpu-xfer 0.182 GB/s; O_DIRECT writes 0.175 GB/s; ratio 1.04x</title>
+<rect x="24.0" y="1027.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="1041.0" font-size="12" fill="#0b0b0b" text-anchor="end">pinned → disk</text>
+<text x="330.0" y="1054.0" font-size="10.5" fill="#52514e" text-anchor="end">vs O_DIRECT writes</text>
+<path d="M 344.0 1032.0 h 67.3 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -67.3 z" fill="#2a78d6"/>
+<text x="421.3" y="1040.0" font-size="11" fill="#0b0b0b">0.182</text>
+<path d="M 344.0 1043.0 h 64.5 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -64.5 z" fill="#eb6834"/>
+<text x="418.5" y="1051.0" font-size="11" fill="#0b0b0b">0.175</text>
+</g>
+<g>
+<title>disk → pageable: tpu-xfer 0.183 GB/s; O_DIRECT reads 0.183 GB/s; ratio 1.0x</title>
+<rect x="24.0" y="1061.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="1075.0" font-size="12" fill="#0b0b0b" text-anchor="end">disk → pageable</text>
+<text x="330.0" y="1088.0" font-size="10.5" fill="#52514e" text-anchor="end">vs O_DIRECT reads</text>
+<path d="M 344.0 1066.0 h 67.7 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -67.7 z" fill="#2a78d6"/>
+<text x="421.7" y="1074.0" font-size="11" fill="#0b0b0b">0.183</text>
+<path d="M 344.0 1077.0 h 67.7 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -67.7 z" fill="#eb6834"/>
+<text x="421.7" y="1085.0" font-size="11" fill="#0b0b0b">0.183</text>
+</g>
+<g>
+<title>pageable → disk: tpu-xfer 0.183 GB/s; O_DIRECT writes 0.175 GB/s; ratio 1.046x</title>
+<rect x="24.0" y="1095.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="1109.0" font-size="12" fill="#0b0b0b" text-anchor="end">pageable → disk</text>
+<text x="330.0" y="1122.0" font-size="10.5" fill="#52514e" text-anchor="end">vs O_DIRECT writes</text>
+<path d="M 344.0 1100.0 h 67.7 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -67.7 z" fill="#2a78d6"/>
+<text x="421.7" y="1108.0" font-size="11" fill="#0b0b0b">0.183</text>
+<path d="M 344.0 1111.0 h 64.5 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -64.5 z" fill="#eb6834"/>
+<text x="418.5" y="1119.0" font-size="11" fill="#0b0b0b">0.175</text>
+</g>
+<g>
+<title>pinned → GCS: tpu-xfer 0.689 GB/s; a multipart upload 0.951 GB/s; ratio 0.683x</title>
+<rect x="24.0" y="1129.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="1143.0" font-size="12" fill="#0b0b0b" text-anchor="end">pinned → GCS</text>
+<text x="330.0" y="1156.0" font-size="10.5" fill="#52514e" text-anchor="end">vs a multipart upload</text>
+<path d="M 344.0 1134.0 h 265.9 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -265.9 z" fill="#2a78d6"/>
+<text x="619.9" y="1142.0" font-size="11" fill="#0b0b0b">0.689</text>
+<path d="M 344.0 1145.0 h 368.5 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -368.5 z" fill="#eb6834"/>
+<text x="722.5" y="1153.0" font-size="11" fill="#0b0b0b">0.951</text>
+</g>
+<g>
+<title>pageable → GCS: tpu-xfer 0.785 GB/s; a multipart upload 0.951 GB/s; ratio 0.851x</title>
+<rect x="24.0" y="1163.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="1177.0" font-size="12" fill="#0b0b0b" text-anchor="end">pageable → GCS</text>
+<text x="330.0" y="1190.0" font-size="10.5" fill="#52514e" text-anchor="end">vs a multipart upload</text>
+<path d="M 344.0 1168.0 h 303.5 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -303.5 z" fill="#2a78d6"/>
+<text x="657.5" y="1176.0" font-size="11" fill="#0b0b0b">0.785</text>
+<path d="M 344.0 1179.0 h 368.5 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -368.5 z" fill="#eb6834"/>
+<text x="722.5" y="1187.0" font-size="11" fill="#0b0b0b">0.951</text>
+</g>
+<g>
+<title>disk → disk: tpu-xfer 0.092 GB/s; the disk read and written at once 0.094 GB/s; ratio 0.979x</title>
+<rect x="24.0" y="1197.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="1211.0" font-size="12" fill="#0b0b0b" text-anchor="end">disk → disk</text>
+<text x="330.0" y="1224.0" font-size="10.5" fill="#52514e" text-anchor="end">vs the disk read and written at once</text>
+<path d="M 344.0 1202.0 h 32.0 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -32.0 z" fill="#2a78d6"/>
+<text x="386.0" y="1210.0" font-size="11" fill="#0b0b0b">0.092</text>
+<path d="M 344.0 1213.0 h 32.8 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -32.8 z" fill="#eb6834"/>
+<text x="386.8" y="1221.0" font-size="11" fill="#0b0b0b">0.094</text>
+</g>
+<g>
+<title>GCS → disk: tpu-xfer 0.176 GB/s; O_DIRECT writes 0.175 GB/s; ratio 1.006x</title>
+<rect x="24.0" y="1231.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="1245.0" font-size="12" fill="#0b0b0b" text-anchor="end">GCS → disk</text>
+<text x="330.0" y="1258.0" font-size="10.5" fill="#52514e" text-anchor="end">vs O_DIRECT writes</text>
+<path d="M 344.0 1236.0 h 64.9 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -64.9 z" fill="#2a78d6"/>
+<text x="418.9" y="1244.0" font-size="11" fill="#0b0b0b">0.176</text>
+<path d="M 344.0 1247.0 h 64.5 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -64.5 z" fill="#eb6834"/>
+<text x="418.5" y="1255.0" font-size="11" fill="#0b0b0b">0.175</text>
+</g>
+<g>
+<title>HBM → disk: tpu-xfer 0.180 GB/s; O_DIRECT writes 0.175 GB/s; ratio 1.029x</title>
+<rect x="24.0" y="1265.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="1279.0" font-size="12" fill="#0b0b0b" text-anchor="end">HBM → disk</text>
+<text x="330.0" y="1292.0" font-size="10.5" fill="#52514e" text-anchor="end">vs O_DIRECT writes</text>
+<path d="M 344.0 1270.0 h 66.5 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -66.5 z" fill="#2a78d6"/>
+<text x="420.5" y="1278.0" font-size="11" fill="#0b0b0b">0.180</text>
+<path d="M 344.0 1281.0 h 64.5 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -64.5 z" fill="#eb6834"/>
+<text x="418.5" y="1289.0" font-size="11" fill="#0b0b0b">0.175</text>
+</g>
+<g>
+<title>peer host → disk: tpu-xfer 0.182 GB/s; O_DIRECT writes 0.175 GB/s; ratio 1.04x</title>
+<rect x="24.0" y="1299.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="1313.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer host → disk</text>
+<text x="330.0" y="1326.0" font-size="10.5" fill="#52514e" text-anchor="end">vs O_DIRECT writes</text>
+<path d="M 344.0 1304.0 h 67.3 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -67.3 z" fill="#2a78d6"/>
+<text x="421.3" y="1312.0" font-size="11" fill="#0b0b0b">0.182</text>
+<path d="M 344.0 1315.0 h 64.5 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -64.5 z" fill="#eb6834"/>
+<text x="418.5" y="1323.0" font-size="11" fill="#0b0b0b">0.175</text>
+</g>
+<g>
+<title>peer HBM → disk: tpu-xfer 0.182 GB/s; O_DIRECT writes 0.175 GB/s; ratio 1.04x</title>
+<rect x="24.0" y="1333.0" width="852.0" height="34.0" fill="none" pointer-events="all"/>
+<text x="330.0" y="1347.0" font-size="12" fill="#0b0b0b" text-anchor="end">peer HBM → disk</text>
+<text x="330.0" y="1360.0" font-size="10.5" fill="#52514e" text-anchor="end">vs O_DIRECT writes</text>
+<path d="M 344.0 1338.0 h 67.3 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -67.3 z" fill="#2a78d6"/>
+<text x="421.3" y="1346.0" font-size="11" fill="#0b0b0b">0.182</text>
+<path d="M 344.0 1349.0 h 64.5 a 4 4 0 0 1 4 4 v 1.0 a 4 4 0 0 1 -4 4 h -64.5 z" fill="#eb6834"/>
+<text x="418.5" y="1357.0" font-size="11" fill="#0b0b0b">0.175</text>
+</g>
+<text x="24.0" y="1419.0" font-size="12" fill="#0b0b0b">These are the rates we measured, not guarantees.</text>
+<text x="24.0" y="1436.0" font-size="12" fill="#52514e">Data: docs/img/data/pairs.csv. The README table is the source.</text>
+</svg>

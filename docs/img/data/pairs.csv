@@ -1,0 +1,34 @@
+pair,tpu_xfer_gb_s,baseline,baseline_gb_s,ratio,size,date,release_bar_met
+pinned → HBM,111.0,jax.device_put loop,116.1,0.956,8 GiB,20 December 2026,yes
+pinned → HBM,111.0,the same loop from tpu-xfer's pool,115.4,0.962,8 GiB,20 December 2026,yes
+HBM → pinned,106.7,jax.device_put loop,109.6,0.974,8 GiB,20 December 2026,yes
+pageable → HBM,82.7,jax.device_put loop,116.1,0.713,8 GiB,20 December 2026,no
+pageable → HBM,82.7,tpu-xfer pinned → HBM,111.2,0.745,8 GiB,20 December 2026,no
+"pageable → HBM, from a buffer just written",82.7,jax.device_put loop,116.1,0.712,8 GiB,20 December 2026,no
+"pageable → HBM, from a buffer just written",82.7,tpu-xfer pinned → HBM,111.2,0.745,8 GiB,20 December 2026,no
+HBM → pageable,66.0,jax.device_put loop,109.6,0.604,8 GiB,20 December 2026,no
+disk → HBM,0.183,O_DIRECT reads,0.183,1.0,512 MiB,16 December 2026,yes
+GCS → HBM,4.53,ranged GETs,10.90,0.416,8 or 16 GiB,16 December 2026,no
+pageable → pinned,88.3,"node-local copy, 24 threads",91.4,0.969,4 GiB,16 December 2026,yes
+pinned → pageable,88.2,node-local copy,91.3,0.966,4 GiB,16 December 2026,yes
+pinned → pinned,88.9,node-local copy,91.6,0.967,4 GiB,16 December 2026,yes
+pageable → pageable,89.0,node-local copy,90.7,0.981,4 GiB,16 December 2026,yes
+disk → pinned,0.183,O_DIRECT reads,0.183,1.0,512 MiB,16 December 2026,yes
+pinned → disk,0.182,O_DIRECT writes,0.175,1.04,512 MiB,16 December 2026,yes
+disk → pageable,0.183,O_DIRECT reads,0.183,1.0,512 MiB,16 December 2026,yes
+pageable → disk,0.183,O_DIRECT writes,0.175,1.046,512 MiB,16 December 2026,yes
+GCS → pinned,9.16,ranged GETs,10.90,0.985,16 GiB,16 December 2026,yes
+pinned → GCS,0.689,a multipart upload,0.951,0.683,4 GiB,16 December 2026,no
+GCS → pageable,9.48,ranged GETs,10.90,0.968,16 GiB,16 December 2026,yes
+pageable → GCS,0.785,a multipart upload,0.951,0.851,4 GiB,16 December 2026,yes
+disk → disk,0.092,the disk read and written at once,0.094,0.979,512 MiB,16 December 2026,yes
+GCS → disk,0.176,O_DIRECT writes,0.175,1.006,512 MiB,16 December 2026,yes
+HBM → disk,0.180,O_DIRECT writes,0.175,1.029,512 MiB,16 December 2026,yes
+peer host → pinned,18.9,plain TCP,18.1,1.025,16 GiB,16 December 2026,yes
+peer host → pageable,21.2,plain TCP,18.1,1.105,16 GiB,16 December 2026,yes
+peer host → HBM,21.0,plain TCP,18.4,1.15,8 or 16 GiB,20 December 2026,yes
+peer host → disk,0.182,O_DIRECT writes,0.175,1.04,512 MiB,16 December 2026,yes
+peer HBM → pinned,21.5,plain TCP,18.4,1.164,8 or 16 GiB,20 December 2026,yes
+peer HBM → pageable,21.2,plain TCP,18.1,1.107,16 GiB,16 December 2026,yes
+peer HBM → HBM,21.0,plain TCP,18.4,1.144,8 or 16 GiB,20 December 2026,yes
+peer HBM → disk,0.182,O_DIRECT writes,0.175,1.04,512 MiB,16 December 2026,yes

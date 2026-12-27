@@ -30,6 +30,7 @@ import contextlib
 import ctypes
 import functools
 import importlib.metadata
+import itertools
 import math
 import os
 import queue
@@ -88,12 +89,17 @@ PUTS_IN_FLIGHT = 2
 # not at all.
 H2D_PUTS_IN_FLIGHT = 2
 # The most bytes of a put to the device. A batch's adjacent moves into a device, contiguous in one
-# pinned piece and in one device region, are put and written as one move up to this size, so that
+# pinned piece and into one device region, are put and written as one move up to this size, so that
 # the backend thread's work a move (an import, a put, a write program, the sums' reads) is paid
 # once for them: on v5p, 32 MiB moves took the thread about as long as their DMA (1.25 ms a wave
 # of 4 devices against 1.15), which bound the rate. 64 MiB is a ring's chunk, the size a ring's
 # moves into devices already are.
 H2D_PUT_BYTES = tpu_xfer.CHUNK_BYTES
+# The most bytes of a batch's moves into one device region that one wave puts and writes together
+# though they are not adjacent in their source: the blocks of a paged cache are a put and a program
+# for each such group, not for each block. A group is a program of as many parts as it has moves,
+# which compiles for longer the more it has, and it is one of the puts a device keeps in flight.
+GROUP_BYTES = 1 << 20
 # The TPU client option a put to pinned_host needs to reach its rate: a freed pinned_host buffer
 # is reused for the next of its size (on v5p, 1.7-2.7x the D2H rate of fresh memory). libtpu
 # documents no client option, so this one is a tuning hint for `PINS`' libtpu alone, which
@@ -177,28 +183,46 @@ def _libtpu_chips(log_dir: Path) -> dict[int, int]:
     return chips
 
 
+def _chip_indices(devices: list) -> dict:
+    """Each device's chip index on its host: its rank, in `local_hardware_id` order, among the
+    devices of its `core_on_chip` (0 for a device that has none). A chip with one device is
+    numbered by its `local_hardware_id`; the devices of a chip of several cores are numbered alike
+    whether jax orders them chips first or cores first, and so share a chip. `devices` are all of
+    the host's local devices: a rank counts only those given."""
+    seen = collections.Counter()
+    chips = {}
+    for d in sorted(devices, key=lambda d: d.local_hardware_id):
+        core = getattr(d, "core_on_chip", 0)
+        chips[d] = seen[core]
+        seen[core] += 1
+    return chips
+
+
 def device_numa(devices: list, sys_root: str = "/sys", log_dir: str | None = None,
                 wait_s: float = 0.0) -> dict:  # fmt: skip
     """Each of `devices`' TPU PCI function and NUMA node, by device: a dict of its chip index
-    (`chip`, its `local_hardware_id`), the vfio group libtpu opened the chip through
-    (`vfio_group`), the function in that group (`pci`), its `node`, and what told the node (`by`).
+    (`chip`, the rank of its `local_hardware_id` among its `core_on_chip`'s: the devices of one
+    chip, on a host that has several cores a chip, share a function and a node), the vfio group
+    libtpu opened the chip through (`vfio_group`), the function in that group (`pci`), its
+    `node`, and what told the node (`by`). `devices` are all of the host's local devices.
 
     jax names no device's PCI function, and sysfs gives only each TPU function's node and IOMMU
     group. So where the TPU functions span nodes, the map is a best-effort heuristic, read only
     from a log directory the caller names (`log_dir`): libtpu's INFO log of this process there,
     a format libtpu does not document, names the vfio group it opened each chip index through,
-    and sysfs the function in each IOMMU group. That a device's `local_hardware_id` is libtpu's
-    chip index is unverified: on a v5p-8 chip 0 is the one whose x+ and y+ links come up, as
-    device 0's coords (0,0,0) say, and libtpu's logical device ids are 0-3. libtpu's chip index
-    does not follow the vfio groups' order: chip 0's group was 2, 2 and 1 on three v5p hosts. A
-    caller that knows its devices' nodes passes them to `Agent.register_device` instead. The node
-    is `by`:
+    and sysfs the function in each IOMMU group. That the chips are numbered in the order of the
+    devices' `local_hardware_id` is unverified: on a v5p-8 chip 0 is the one whose x+ and y+
+    links come up, as device 0's coords (0,0,0) say, and libtpu's logical device ids are 0-3.
+    libtpu's chip index does not follow the vfio groups' order: chip 0's group was 2, 2 and 1 on
+    three v5p hosts. A caller that knows its devices' nodes passes them to
+    `Agent.register_device` instead. The node is `by`:
     - "libtpu_log": the node of the device's function;
     - "one_node": the node of every TPU function, where they are all on one, the log aside;
     - "unknown": None, where neither tells it.
     The log is buffered: where the TPU functions span nodes and the log is there, this waits until
     it names every device's chip, for at most `wait_s` seconds."""
     funcs = dict(tpu_xfer.tpu_functions(sys_root))
+    chip_of = _chip_indices(devices)
     nodes = set(funcs.values())
     one = next(iter(nodes)) if len(nodes) == 1 else None
     log = Path(log_dir) if log_dir is not None else None
@@ -206,12 +230,12 @@ def device_numa(devices: list, sys_root: str = "/sys", log_dir: str | None = Non
     chips = _libtpu_chips(log) if funcs and log is not None else {}
     logged = log is not None and any(log.glob(f"*INFO*.{os.getpid()}"))
     while (len(nodes) > 1 and logged and time.monotonic() < deadline
-           and any(d.local_hardware_id not in chips for d in devices)):  # fmt: skip
+           and any(chip_of[d] not in chips for d in devices)):  # fmt: skip
         time.sleep(1.0)
         chips = _libtpu_chips(log)
     out = {}
     for d in devices:
-        chip = d.local_hardware_id
+        chip = chip_of[d]
         group = chips.get(chip)
         members = Path(sys_root, "kernel/iommu_groups", str(group), "devices")
         pcis = [p.name for p in members.glob("*") if p.name in funcs] if group is not None else []
@@ -237,26 +261,38 @@ def _offsets(region_words: int) -> tuple:
 
 
 @functools.partial(jax.jit, donate_argnums=0, static_argnums=3)
-def _write_words(into: jax.Array, words: jax.Array, at: jax.Array, parts: tuple) -> tuple:
-    """`words` written into `into` at word `at`, and the checksum there of each of its parts, of
-    `parts` words each in order, in one program."""
+def _write_words(into: jax.Array, words: tuple, at: jax.Array, layout: tuple) -> tuple:
+    """`words`, arrays one after another, written into `into`, and the checksum where each part
+    landed, in one program. `layout` is a tuple of write spans, each the tuple of the word counts
+    of the parts it holds: a span is written by one `dynamic_update_slice`, at the word `at[s]` of
+    its place `s`, and its parts' checksums are taken at their word indices."""
+    flat = words[0] if len(words) == 1 else jnp.concatenate(words)
     sums, k = [], 0
-    for n in parts:
-        sums.append(checksum(words[k : k + n], (at + k,)))
-        k += n
-    return jax.lax.dynamic_update_slice(into, words, (at,)), tuple(sums)
+    for s, parts in enumerate(layout):
+        start = k
+        for n in parts:
+            sums.append(checksum(flat[k : k + n], (at[s] + (k - start),)))
+            k += n
+        into = jax.lax.dynamic_update_slice(into, flat[start:k], (at[s],))
+    return into, tuple(sums)
+
+
+def _compile_group(region_words: int, units: tuple, layout: tuple, device):
+    """`_write_words` compiled for arrays of `units` words each, with the write spans `layout`,
+    into a region of `region_words` words on `device`."""
+    on = SingleDeviceSharding(device)
+    region = jax.ShapeDtypeStruct((region_words,), jnp.uint32, sharding=on)
+    words = tuple(jax.ShapeDtypeStruct((n,), jnp.uint32, sharding=on) for n in units)
+    dtype, x64 = _offsets(region_words)
+    at = jax.ShapeDtypeStruct((len(layout),), dtype)
+    with x64:
+        return _write_words.lower(region, words, at, layout).compile()
 
 
 def _compile_writer(region_words: int, parts: tuple, device):
-    """`_write_words` compiled for words of `parts` words each into a region of `region_words`
-    words on `device`."""
-    on = SingleDeviceSharding(device)
-    region = jax.ShapeDtypeStruct((region_words,), jnp.uint32, sharding=on)
-    words = jax.ShapeDtypeStruct((sum(parts),), jnp.uint32, sharding=on)
-    dtype, x64 = _offsets(region_words)
-    at = jax.ShapeDtypeStruct((), dtype)
-    with x64:
-        return _write_words.lower(region, words, at, parts).compile()
+    """`_write_words` compiled for words of `parts` words each, one write span, into a region of
+    `region_words` words on `device`."""
+    return _compile_group(region_words, (sum(parts),), (parts,), device)
 
 
 @functools.partial(jax.jit, static_argnums=2)
@@ -324,20 +360,25 @@ class HbmBackend:
     As an agent's backend, it moves pinned host memory into device memory and back: the moves of
     every batch posted are queued per device in order, and each device has `h2d_in_flight` puts
     in flight, whichever batches they are of. A batch's adjacent moves into a device, contiguous
-    in one piece of a pinned region and in one device region, are issued as one move of at most
-    `H2D_PUT_BYTES`: one import, one put and one program that writes them and takes each one's
-    checksum. Each pass issues one move for each device with room (a wave): the puts of its moves
-    into devices in one `jax.device_put`, its moves out of devices a program call each, all made
-    as the wave is issued. Once the oldest wave lands, the waves the devices then have room for
-    are issued, and the oldest wave's moves are finished while those are in flight. A batch ends
-    once its last move is finished and its sums are computed: each sum is started to the host as
-    it is taken and read once it is computed, as later waves are finished, and the sums not yet
-    read are read for every batch that ends at once in one call.
+    in one piece of a pinned region and into one device region, wherever they land there, are
+    issued as one move of at most `H2D_PUT_BYTES`: one import, one put and one program that writes
+    them and takes each one's checksum. The moves of a batch into one device region that are not
+    adjacent in their source follow such a move in the same wave, up to `GROUP_BYTES` together,
+    and are written by the same program, a group: a batch of many small moves is a put and a
+    program for each group, not for each move. Each pass issues one move, with its group, for each
+    device with room (a wave): the puts of its moves into devices in one `jax.device_put`, its
+    moves out of devices a program call each, all made as the wave is issued. Once the oldest wave
+    lands, the waves the devices then have room for are issued, and the oldest wave's moves are
+    finished while those are in flight. A batch ends once its last move is finished and its sums
+    are computed: each sum is started to the host as it is taken and read once it is computed, as
+    later waves are finished, and the sums not yet read are read for every batch that ends at once
+    in one call.
     - pinned to device: the span is imported by the backend's `import_pinned` (the module's,
       unless another is given: CPU has no kDLTPUHost import, and its tests give a copy) and put
-      to the device of the destination region's `DeviceBuffer`, whose array the landed words replace (a part of the
-      region is written into it, the old array donated); the device checksum of each move's words
-      is taken where they landed, in the program that writes them, for the agent to check;
+      to the device of the destination region's `DeviceBuffer`, whose array the landed words
+      replace (a part of the region is written into it, the old array donated); the device
+      checksum of each move's words is taken where they landed, in the program that writes them,
+      for the agent to check;
     - device to pinned: the destination span is imported as the other way's source is, and the
       region's words (a part of it read out by a program of its own) are copied into it by a
       program whose output aliases the donated import (`_into_slot`): on a TPU the DMA writes the
@@ -381,7 +422,7 @@ class HbmBackend:
         self._lock = threading.Lock()
         self.timings: collections.deque = collections.deque(maxlen=1024)
         self.counters = dict.fromkeys(("waves", "make_s", "issue_s", "land_s", "finish_s",
-                                       "writes", "sums_s", "slot_copies"), 0)  # fmt: skip
+                                       "writes", "spans", "sums_s", "slot_copies"), 0)  # fmt: skip
         # The thread's agent batches: not ended, by id; per device in turn, the moves not issued;
         # the waves in flight, oldest first, and the puts of each device among them; the batches
         # whose moves have all finished; and the moves written whose sums are not yet read, in
@@ -511,6 +552,7 @@ class HbmBackend:
         return -(-base // _PAGE_BYTES) * _PAGE_BYTES, array
 
     def register(self, info: dict) -> None:
+        """Notes a device or pinned region that the agent registered."""
         if info["kind"] == "device":
             array = info["owner"].array
             (device,) = array.devices()
@@ -525,6 +567,7 @@ class HbmBackend:
                 self._prepare(self._device_regions.values(), [info["piece"] // 4])
 
     def deregister(self, info: dict) -> None:
+        """Forgets a device or pinned region that the agent let go."""
         if info["kind"] == "device":
             with self._lock:
                 del self._device_regions[info["id"]]
@@ -534,9 +577,11 @@ class HbmBackend:
                 del self._pinned_devices[info["id"]]
 
     def post(self, batch, completion) -> None:
+        """Queues a batch of moves on the backend's thread."""
         self._jobs.put(("batch", (batch, completion, time.perf_counter())))
 
     def cancel(self, batch_id: int) -> None:
+        """Queues the cancel of a batch on the backend's thread, after the batch's post."""
         # After the batch's post, which the agent's calls reach the backend in order with.
         self._jobs.put(("cancel", batch_id))
 
@@ -565,14 +610,13 @@ class HbmBackend:
         if b.left == 0:
             self._ending.append(b)
 
-    def _joins(self, b: _Batch, ix: list, b2: _Batch, i: int) -> bool:
-        """Whether `b2`'s move `i` joins `b`'s moves `ix` (adjacent moves into a device) into one
-        move: the batch's next move, into the same device region right after them, from the same
-        piece of the same pinned region right after them, the joined move at most
-        `H2D_PUT_BYTES`."""
+    def _joins(self, b: _Batch, ix: list, b2: _Batch, i: int, limit: int) -> bool:
+        """Whether `b2`'s move `i` joins `b`'s moves `ix` (adjacent in their source, into a device)
+        into one move: the batch's next move, into the same device region wherever, from the same
+        piece of the same pinned region right after them, the joined move at most `limit` bytes."""
         if b2 is not b or i != ix[-1] + 1:
             return False
-        (src0, dst0), (src1, dst1), (src, dst) = b.moves[ix[0]], b.moves[ix[-1]], b.moves[i]
+        (src0, dst0), (src1, _), (src, dst) = b.moves[ix[0]], b.moves[ix[-1]], b.moves[i]
         if dst.kind != "device" or dst0.kind != "device":
             return False
         with self._lock:
@@ -580,14 +624,39 @@ class HbmBackend:
         end = src.offset + src.nbytes
         return (piece is not None and src.region == src0.region and dst.region == dst0.region
                 and src.offset == src1.offset + src1.nbytes
-                and dst.offset == dst1.offset + dst1.nbytes
                 and src0.offset // piece == (end - 1) // piece
-                and end - src0.offset <= H2D_PUT_BYTES)  # fmt: skip
+                and end - src0.offset <= limit)  # fmt: skip
+
+    def _take(self, q: collections.deque) -> tuple:
+        """Takes the next move queued, `b`'s, with the moves after it that join it (`_joins`): a
+        unit, a put of one array and its write. Moves into a device are followed by more units of
+        the batch, into the same region, up to `GROUP_BYTES` together (`H2D_PUT_BYTES`, if less):
+        a group, written by one program. `b` and the units, the tuples of their moves' indices."""
+        b, i = q.popleft()
+        ix = [i]
+        while q and self._joins(b, ix, *q[0], H2D_PUT_BYTES):
+            ix.append(q.popleft()[1])
+        units = [tuple(ix)]
+        dst0 = b.moves[i][1]
+        room = min(GROUP_BYTES, H2D_PUT_BYTES)
+        while dst0.kind == "device" and q and q[0][0] is b:
+            used = sum(b.moves[k][1].nbytes for u in units for k in u)
+            next_ = b.moves[q[0][1]][1]
+            if next_.kind != "device" or next_.region != dst0.region:
+                break
+            if used + next_.nbytes > room:
+                break
+            ix = [q.popleft()[1]]
+            while q and self._joins(b, ix, *q[0], room - used):
+                ix.append(q.popleft()[1])
+            units.append(tuple(ix))
+        return b, units
 
     @staticmethod
     def _spans(b: _Batch, ix: tuple) -> tuple:
-        """The source and destination spans of `b`'s moves `ix`: the one move's, or of adjacent
-        moves (`_joins`), spans joining theirs (`_Joined`)."""
+        """The source and destination spans of `b`'s moves `ix`: the one move's, or of moves
+        adjacent in their source (`_joins`), a source span joining theirs and a destination one
+        with the first's region (`_Joined`)."""
         if len(ix) == 1:
             return b.moves[ix[0]]
         (src, dst), (last, _) = b.moves[ix[0]], b.moves[ix[-1]]
@@ -596,34 +665,31 @@ class HbmBackend:
                 _Joined(dst.kind, dst.region, dst.offset, nbytes, None, dst.owner))  # fmt: skip
 
     def _issue(self) -> bool:
-        """Issues the next queued move of each device with fewer than `h2d_in_flight` moves in
-        flight, with the moves after it that join it (`_joins`), in one wave, dropping the moves
-        of batches that stopped; whether it issued any."""
+        """Issues the next queued move of each device with fewer than `h2d_in_flight` puts in
+        flight, with the moves that go with it (`_take`), in one wave, dropping the moves of
+        batches that stopped; whether it issued any."""
         wave = []
         for d, q in list(self._queued.items()):
             while q and q[0][0].stopped():
                 self._settle(q.popleft()[0])
             if q and self._busy[d] < self.h2d_in_flight:
-                b, i = q.popleft()
-                ix = [i]
-                while q and self._joins(b, ix, *q[0]):
-                    ix.append(q.popleft()[1])
-                wave.append((d, b, tuple(ix)))
+                wave.append((d, *self._take(q)))
             if not q:
                 del self._queued[d]
         if not wave:
             return False
         c = time.perf_counter()
         items, made = [], []
-        for d, b, ix in wave:
+        for d, b, units in wave:
             b.started = b.started or c
             try:
-                made.append(self._make(*self._spans(b, ix)))
+                arrays = [self._make(*self._spans(b, ix)) for ix in units]
             except Exception as e:  # noqa: BLE001 - the batch's failure, routed to it
                 b.fail(e)
-                self._settle(b, len(ix))
+                self._settle(b, sum(map(len, units)))
                 continue
-            items.append((d, b, ix))
+            made.extend(arrays)
+            items.append((d, b, units))
         self.counters["make_s"] += time.perf_counter() - c
         if not items:
             return True
@@ -631,9 +697,9 @@ class HbmBackend:
         try:
             landed = self._start(items, made)
         except Exception as e:  # noqa: BLE001 - the batches' failure, routed to them
-            for _, b, ix in items:
+            for _, b, units in items:
                 b.fail(e)
-                self._settle(b, len(ix))
+                self._settle(b, sum(map(len, units)))
             return True
         self.counters["issue_s"] += time.perf_counter() - c
         self.counters["waves"] += 1
@@ -659,35 +725,43 @@ class HbmBackend:
         while self._issue():
             pass
         c = time.perf_counter()
-        for (d, b, ix), x, y in zip(items, made, landed, strict=True):
+        at = 0
+        for d, b, units in items:
+            xs, ys = made[at : at + len(units)], landed[at : at + len(units)]
+            at += len(units)
             if failed is not None:
                 b.fail(failed)
             elif b.stopped():
-                if b.moves[ix[0]][1].kind == "device":
+                for x in xs if b.moves[units[0][0]][1].kind == "device" else ():
                     x.delete()
-                y.delete()
+                for y in ys:
+                    y.delete()
             else:
                 try:
-                    self._finish(b, ix, d, x, y)
+                    self._finish(b, units, d, xs, ys)
                 except Exception as e:  # noqa: BLE001 - the batch's failure, routed to it
                     b.fail(e)
-            self._settle(b, len(ix))
+            self._settle(b, sum(map(len, units)))
         self._read_sums()
         self.counters["finish_s"] += time.perf_counter() - c
 
-    def _finish(self, b: _Batch, ix: tuple, d, made: jax.Array, landed: jax.Array) -> None:
-        """Finishes `b`'s moves `ix`, of device `d`, landed in `landed` from `made`."""
-        src, dst = self._spans(b, ix)
-        if dst.kind == "device":
-            b.nodes[f"{d.id}/{tpu_xfer.node_of(src.address, src.nbytes)}"] += len(ix)
-            made.delete()
-            parts = tuple(b.moves[i][1].nbytes // 4 for i in ix)
-            for i, s in zip(ix, self._landed_on_device(dst, landed, parts), strict=True):
+    def _finish(self, b: _Batch, units: list, d, made: list, landed: list) -> None:
+        """Finishes `b`'s `units` (tuples of its moves' indices), of device `d`, landed in the
+        arrays `landed` from `made`, one for each unit."""
+        if b.moves[units[0][0]][1].kind == "device":
+            for ix, x in zip(units, made, strict=True):
+                src, _ = self._spans(b, ix)
+                b.nodes[f"{d.id}/{tpu_xfer.node_of(src.address, src.nbytes)}"] += len(ix)
+                x.delete()
+            sums = self._landed_on_device(b, units, landed)
+            for i, s in zip((i for ix in units for i in ix), sums, strict=True):
                 b.sums[i] = s
                 s.copy_to_host_async()
                 self._summing.append((b, i))
         else:
-            at = landed.unsafe_buffer_pointer()
+            ((ix,), (y,)) = (units, landed)
+            _, dst = self._spans(b, ix)
+            at = y.unsafe_buffer_pointer()
             if at != dst.address:
                 # XLA aliases a donated input to an output only where it can, and CPU's runtime
                 # never does (CPU has no kDLTPUHost import, so the import is a copy). Where the
@@ -695,7 +769,7 @@ class HbmBackend:
                 # released (ctypes calls run without it).
                 ctypes.memmove(dst.address, at, dst.nbytes)
                 self.counters["slot_copies"] += 1
-            landed.delete()
+            y.delete()
             b.landed_nodes[f"{d.id}/{tpu_xfer.node_of(dst.address, dst.nbytes)}"] += 1
 
     def _read_sums(self) -> None:
@@ -768,8 +842,9 @@ class HbmBackend:
         the copies' calls), waiting for them to land (`land_s`), finishing the landed ones
         (`finish_s`: writing and summing, letting go of the slots' views, and reading the sums
         computed), and reading the rest of the sums back as batches end (`sums_s`); the programs
-        that wrote moves' words into parts of device regions (`writes`, moves joined into one
-        counted once); and the moves out of a device whose output was not their slot, and so
+        that wrote moves' words into parts of device regions (`writes`, moves joined
+        or grouped into one counted once) and the write spans of them (`spans`: moves that land
+        one after another in one move are one span); and the moves out of a device whose output was not their slot, and so
         were copied into it (`slot_copies`)."""
         del self._live[b.id]
         ended = time.perf_counter()
@@ -825,16 +900,17 @@ class HbmBackend:
 
     @staticmethod
     def _start(items: list, made: list) -> list:
-        """Starts the moves `items` from the arrays `_make` made for each: those into devices in
-        one put, each out of a device by a call of `_into_slot`. The arrays they land in, in
+        """Starts the units of `items` from the arrays `_make` made for each: those into devices
+        in one put, each out of a device by a call of `_into_slot`. The arrays they land in, in
         order."""
-        up = [k for k, (_, b, ix) in enumerate(items) if b.moves[ix[0]][1].kind == "device"]
+        units = [(d, b, ix) for d, b, ixs in items for ix in ixs]
+        up = [k for k, (_, b, ix) in enumerate(units) if b.moves[ix[0]][1].kind == "device"]
         landed = {}
         if up:
             puts = jax.device_put([made[k][0] for k in up], [made[k][1] for k in up])
             landed = dict(zip(up, puts, strict=True))
         return [landed[k] if k in landed else _into_slot(d)(made[k][1], made[k][0])
-                for k, (d, _, _) in enumerate(items)]  # fmt: skip
+                for k, (d, _, _) in enumerate(units)]  # fmt: skip
 
     def _prepare(self, regions, move_words) -> None:
         """Starts compiling the write program for moves of each of `move_words` words into each
@@ -845,34 +921,55 @@ class HbmBackend:
                 if n < words and key not in self._writers:
                     self._writers[key] = self._compiles.submit(_compile_writer, *key)
 
-    def _writer(self, into: jax.Array, parts: tuple):
-        """The write program for words of `parts` words each into `into`: compiled at
-        registration, else now."""
+    def _writer(self, into: jax.Array, units: tuple, layout: tuple):
+        """The write program for arrays of `units` words each, written as the write spans
+        `layout` into `into`: compiled at registration, else now."""
         (device,) = into.devices()
-        key = (into.shape[0], parts, device)
+        if len(units) == 1 and len(layout) == 1:
+            key, compile_ = (into.shape[0], layout[0], device), _compile_writer
+        else:
+            key, compile_ = (into.shape[0], units, layout, device), _compile_group
         with self._lock:
             compiled = self._writers.get(key)
         if compiled is None:
             compiled = concurrent.futures.Future()
-            compiled.set_result(_compile_writer(*key))
+            compiled.set_result(compile_(*key))
             with self._lock:
                 self._writers[key] = compiled
         return compiled.result()
 
-    def _landed_on_device(self, dst, words: jax.Array, parts: tuple) -> list:
-        """Puts `words`, landed in `dst`'s device, in `dst`'s region: in place of the region's
-        array where they are all of it in one part, else by one program (counted in
-        `counters["writes"]`). The checksum on the device of each of its parts, of `parts` words
-        each in order."""
-        buf, at = dst.owner, dst.offset // 4
-        if (at, parts) == (0, (buf.array.shape[0],)):
-            buf.array = words
-            return [checksum(words, (at,))]
-        write = self._writer(buf.array, parts)
-        dtype, x64 = _offsets(buf.array.shape[0])
+    def _landed_on_device(self, b: _Batch, units: list, words: list) -> list:
+        """Puts `words`, arrays landed in a device, one for each of `b`'s `units`, in the device
+        region of the first move's destination, each move's words at its destination: the units'
+        moves that land one after another are one write span. The checksum on the device of each
+        move's words, in order."""
+        layout, ats = [], []
+        for ix in units:
+            dsts = [b.moves[i][1] for i in ix]
+            sizes = tuple(dst.nbytes // 4 for dst in dsts)
+            if all(a.offset + a.nbytes == c.offset for a, c in itertools.pairwise(dsts)):
+                layout.append(sizes)
+                ats.append(dsts[0].offset // 4)
+            else:
+                layout.extend((n,) for n in sizes)
+                ats.extend(dst.offset // 4 for dst in dsts)
+        return self._written(b.moves[units[0][0]][1].owner, words, tuple(layout), ats)
+
+    def _written(self, buf, words: list, layout: tuple, ats: list) -> list:
+        """Writes `words` into the region of `buf`, the array of a device region: in place of the
+        region's array where they are all of it in one part, else by one program (counted in
+        `counters["writes"]`, its write spans in `counters["spans"]`). The checksum on the device
+        of each part of `layout`, in order."""
+        region = buf.array.shape[0]
+        if len(words) == 1 and layout == ((region,),) and ats == [0]:
+            buf.array = words[0]
+            return [checksum(words[0], (0,))]
+        write = self._writer(buf.array, tuple(w.shape[0] for w in words), layout)
+        dtype, x64 = _offsets(region)
         with x64:
-            buf.array, sums = write(buf.array, words, dtype(at))
+            buf.array, sums = write(buf.array, tuple(words), np.array(ats, dtype))
         self.counters["writes"] += 1
+        self.counters["spans"] += len(layout)
         return list(sums)
 
 
@@ -969,6 +1066,7 @@ class _Checksum:
         return program(*args, **kwargs)
 
     def lower(self, x, starts=None):
+        """Lowers the program that a call on `x` runs."""
         program, args, kwargs = self._program(x, starts)
         return program.lower(*args, **kwargs)
 

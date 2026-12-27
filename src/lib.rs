@@ -1,8 +1,9 @@
 //! A data-movement library for TPU hosts: an [`Agent`] per process moves bytes between registered
 //! memory regions, its own and its peers', through [`backend`]s picked per pair of memories.
-//! Beside it: host to host over TCP ([`tcp`]); objects of GCS and local directories, with GCS's
-//! throttled requests retried (`object`, feature `gcs`); the route cost model ([`route`]); the
-//! per-host chunk scheduler ([`sched`]); integrity sums ([`sums`]); pools of host memory cut into
+//! Beside it: host to host over TCP ([`tcp`]); objects of GCS, local directories and gRPC
+//! key-value servers, with GCS's throttled requests retried (`object`, features `gcs` and `grpc`);
+//! the route cost model ([`route`]); the per-host chunk scheduler ([`sched`]); integrity sums
+//! ([`sums`]); pools of host memory cut into
 //! pieces for DMA ([`pool`]); and stores of KV segments ([`segments`]). With feature `python`, the
 //! extension of the `tpu_xfer` Python package.
 
@@ -25,22 +26,25 @@ pub mod segments;
 pub mod sums;
 pub mod tcp;
 pub mod topology;
+pub mod transform;
 mod workers;
 
 pub use memcpy::PartTimes;
 
 pub use agent::{
     copies_armed, copies_in_flight, Agent, AgentConfig, CopiesState, CopiesWatch, Corrupt, Desc,
-    DescList, ExposeOpts, FileMode, Grant, HopReport, HostKind, LocalAddr, NicBytes, NicStats,
-    Notif, Notifications, Peer, Posted, Region, RegionId, Report, Req, ReqOpts, Side, SourceReport,
-    Stats, Status, Sum, Verify, COPIES_IN_FLIGHT, COPIES_IN_FLIGHT_BYTES,
+    DescList, ExposeOpts, FileMode, Grant, HopReport, HostKind, LandedSum, LocalAddr, NicBytes,
+    NicStats, Notif, Notifications, Peer, Posted, Region, RegionId, Report, Req, ReqOpts, Side,
+    SourceReport, Stats, Status, Sum, Verify, COPIES_IN_FLIGHT, COPIES_IN_FLIGHT_BYTES,
 };
 
 /// The version of the wire between agents: of an agent's metadata, its grants, its control
 /// connections and its tcp chunk streams. Agents of two versions refuse each other. Of version 2,
 /// a chunk server answers each stream's hello with its data address on each NIC, at each of which
-/// it accepts streams.
-pub const WIRE_VERSION: u32 = 2;
+/// it accepts streams. Of version 3, a chunk server answers a subscription to the arms of a list
+/// of uuids with a frame of rows as they are armed, and serves a warm-up arm, whose token its
+/// agent's metadata carries.
+pub const WIRE_VERSION: u32 = 3;
 
 /// Refuses `theirs`, the wire version of `peer` (its name or address), unless it is
 /// [`WIRE_VERSION`].
@@ -82,6 +86,10 @@ pub enum Error {
         expected: Sum,
         got: Sum,
     },
+    /// The transform of a request ([`transform::Transform`]) failed on descriptor `desc`, the
+    /// index of the source and destination descriptors it was applied to.
+    #[error("descriptor {desc}: the transform failed: {msg}")]
+    Transform { desc: usize, msg: String },
     #[error("{0}")]
     Io(Arc<std::io::Error>),
     #[error("the peer failed: {0}")]
@@ -109,6 +117,7 @@ impl Error {
             Self::Deadline => "deadline",
             Self::Cancelled => "cancelled",
             Self::Integrity { .. } => "integrity",
+            Self::Transform { .. } => "transform",
             Self::Io(_) => "io",
             Self::PeerFailed(_) => "peer_failed",
             Self::Backend { .. } => "backend",

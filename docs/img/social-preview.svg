@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" font-family="system-ui, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="title desc">
+<title id="title">tpu-xfer: data movement for TPU hosts</title>
+<desc id="desc">The name tpu-xfer with three measured rates: pinned memory to HBM, a peer's HBM to pinned memory, and disk to HBM, on TPU v5p-16, two hosts, one NIC each.</desc>
+<rect x="0.5" y="0.5" width="1279" height="639" rx="8" fill="#fcfcfb" stroke="#c3c2b7"/>
+<rect x="0.0" y="0.0" width="1280.0" height="640.0" rx="0" fill="#fcfcfb"/>
+<rect x="80.0" y="92.0" width="72.0" height="8.0" rx="4" fill="#2a78d6"/>
+<text x="80.0" y="200.0" font-size="96" fill="#0b0b0b" font-weight="700">tpu-xfer</text>
+<text x="80.0" y="258.0" font-size="26" fill="#52514e">Data movement for TPU hosts: HBM, host memory, disk, GCS and peer hosts.</text>
+<text x="80.0" y="440.0" font-size="76" fill="#0b0b0b" font-weight="700">111.0</text>
+<text x="80.0" y="480.0" font-size="24" fill="#0b0b0b" font-weight="600">GB/s, pinned → HBM</text>
+<text x="80.0" y="512.0" font-size="20" fill="#52514e">0.956x of jax.device_put loop</text>
+<text x="480.0" y="440.0" font-size="76" fill="#0b0b0b" font-weight="700">21.5</text>
+<text x="480.0" y="480.0" font-size="24" fill="#0b0b0b" font-weight="600">GB/s, peer HBM → pinned</text>
+<text x="480.0" y="512.0" font-size="20" fill="#52514e">1.164x of plain TCP</text>
+<text x="880.0" y="440.0" font-size="76" fill="#0b0b0b" font-weight="700">0.183</text>
+<text x="880.0" y="480.0" font-size="24" fill="#0b0b0b" font-weight="600">GB/s, disk → HBM</text>
+<text x="880.0" y="512.0" font-size="20" fill="#52514e">1.0x of O_DIRECT reads</text>
+<text x="80.0" y="584.0" font-size="18" fill="#52514e">TPU v5p-16, two hosts, one NIC each, measured 16 December 2026 and 20 December 2026.</text>
+<text x="80.0" y="610.0" font-size="18" fill="#0b0b0b" font-weight="600">These are the rates we measured, not guarantees.</text>
+</svg>

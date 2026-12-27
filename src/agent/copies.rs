@@ -16,7 +16,7 @@ use tokio::time::Instant;
 
 use super::{
     cancelled, check_device_sums, check_grant, checkable, kind_of, lens, local_agent, process,
-    ArmCheck, Claimed, DescList, Grant, Inner, Lending, Moves, Peer, ReqOpts, Result, Sum,
+    sums_of, ArmCheck, Claimed, DescList, Grant, Inner, Lending, Moves, Peer, ReqOpts, Result, Sum,
     SumCheck, Verify,
 };
 use crate::backend::{Backend, MemKind, Move, Pair, Progress, Source, Span};
@@ -352,8 +352,8 @@ impl Inner {
         if opts.notify.is_some() {
             return Err(Error::Invalid("a read of copies notifies no peer".into()));
         }
-        let sums: Vec<Option<Sum>> = (d.0.iter().zip(&first))
-            .map(|(d, &(_, sum))| d.sum.or(sum))
+        let sums: Vec<Option<Sum>> = (sums_of(&d.0).into_iter().zip(&first))
+            .map(|(d, &(_, sum))| d.or(sum))
             .collect();
         check_device_sums(kind, sums.iter().flatten(), opts.verify)?;
         Ok(Copies {
@@ -1211,6 +1211,7 @@ fn checked(
                 desc,
                 sum,
                 moves: 0..1,
+                expected: true,
             })
             .collect(),
         verify: c.verify,

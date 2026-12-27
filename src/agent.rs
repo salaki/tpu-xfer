@@ -40,13 +40,22 @@ use crate::pool::{self, Pool};
 use crate::sums::CrcTime;
 use crate::tcp::{
     close_after_peer, streams_for, ByAddr, ChunkClient, ChunkServer, Lent, PullError, TcpBackend,
-    Token, REQUEST_BYTES_BY_ADDR,
+    Token, Warmed, REQUEST_BYTES_BY_ADDR,
 };
 use crate::topology::{Nic, Topology};
+use crate::transform::Transform;
 use crate::workers::{Job, Workers};
 use crate::{check_wire, Error, WIRE_VERSION};
 
 mod copies;
+#[cfg(test)]
+mod deferred_tests;
+mod strided;
+#[cfg(test)]
+mod tcp_reads;
+#[cfg(test)]
+mod test_util;
+mod xform;
 
 pub use copies::{
     copies_armed, copies_in_flight, CopiesState, CopiesWatch, Corrupt, SourceReport,
@@ -69,8 +78,15 @@ pub enum Sum {
 pub enum Verify {
     /// For raw baselines in benchmarks only.
     None,
+    /// Each descriptor's sum is checked as its bytes land, and a mismatch fails the request.
     #[default]
     Sums,
+    /// No sum is checked: the request completes once its bytes have landed, and its report holds
+    /// the sum each destination descriptor landed with, beside the sum it was expected to have
+    /// ([`Report::sums`]), for the caller to compare later ([`Report::mismatches`]). A transform's
+    /// source sums are still checked before the transform. Not for writes into a peer's grant or
+    /// reads of copies, which are refused.
+    Deferred,
 }
 
 /// What can DMA a host region.
@@ -120,13 +136,18 @@ fn dio_align(path: &Path) -> Result<u64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RegionId(pub u64);
 
-/// `len` bytes at `offset` of region `region`, and the sum of them if the source knows it.
+/// `count` blocks of `len` bytes at `offset + i * stride` of region `region`, `i < count`, and the
+/// sum of the bytes of a plain descriptor if the source knows it. A plain descriptor is one block
+/// (`count` 1, whose `stride` is 0 and not read); a strided one has `count` of 2 or more, a
+/// `stride` of at least `len`, and no sum. The blocks' bytes are the descriptor's, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Desc {
     pub region: RegionId,
     pub offset: u64,
     pub len: u64,
     pub sum: Option<Sum>,
+    pub count: u64,
+    pub stride: u64,
 }
 
 /// Descriptors of one kind of memory, in order.
@@ -190,6 +211,21 @@ impl Region {
             offset,
             len,
             sum: None,
+            count: 1,
+            stride: 0,
+        }
+    }
+
+    /// `count` blocks of `len` bytes at `offset + i * stride`, without a sum: the plain
+    /// descriptor [`Self::desc`] gives for one block.
+    pub fn desc_strided(&self, offset: u64, len: u64, stride: u64, count: u64) -> Desc {
+        if count == 1 {
+            return self.desc(offset, len);
+        }
+        Desc {
+            stride,
+            count,
+            ..self.desc(offset, len)
         }
     }
 
@@ -247,6 +283,10 @@ pub struct Peer {
     /// a time.
     #[serde(default)]
     pub(crate) arm_watch: bool,
+    /// The token that [`Agent::warm_up`] asks the peer's data server for its warm-up arm
+    /// with; none of a peer that serves no reads.
+    #[serde(default)]
+    warm: Option<Token>,
     /// The address of each of the peer's backends that lends ([`Backend::address`]), by name:
     /// none of a peer whose backends lend nothing, whose metadata then carries no such field.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -415,6 +455,9 @@ pub struct ReqOpts {
     /// landing. A wait for a source's arm is not a stall. Default `None`: a source fails only by
     /// a read's error or a corrupt descriptor.
     pub source_stall: Option<Duration>,
+    /// Passes each source descriptor's bytes through the transform into the destination
+    /// descriptor of the same index ([`crate::transform`]); default none.
+    pub transform: Option<Arc<dyn Transform>>,
 }
 
 impl ReqOpts {
@@ -427,6 +470,7 @@ impl ReqOpts {
             ring: None,
             have: Vec::new(),
             source_stall: None,
+            transform: None,
         }
     }
 }
@@ -439,6 +483,10 @@ const TOO_MANY_POSTED: &str = "too many requests in flight";
 // from the sweep of chunk bytes and copies in flight that the next v5p cell runs (the xfer_pairs
 // bench's `--chunk_mib` and `--in_flight`), not before: on CPU no rate depends on it.
 pub const CHUNK_BYTES: u64 = 64 << 20;
+/// The most bytes of a group of moves that share a slot of a ring, when each is shorter than this:
+/// a request into device memory of many small moves lands in as few chunks and programs as these
+/// bytes allow, not one for each move. A group of 64 KiB blocks is 16 moves, and of 16 KiB 64.
+const GATHER_BYTES: u64 = 1 << 20;
 /// The slots of a ring of an agent's own per device it serves, unless its config says
 /// ([`AgentConfig::ring_slots_per_device`]): a chunk for each of the puts an HBM backend keeps in
 /// flight per device (`tpu_xfer_jax`'s 2).
@@ -555,7 +603,11 @@ impl AsRef<[u8]> for SlotLent {
 /// What a request did.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
+    /// The bytes the request landed in its destination.
     pub bytes: u64,
+    /// The bytes the request read from its source: the destination's but for a request with a
+    /// transform, whose source descriptors differ in length from their destinations'.
+    pub source_bytes: u64,
     pub seconds: f64,
     /// The bytes the request received over tcp, by local interface ([`Stats::nics`]'s entries),
     /// and their rate over the request's seconds. A write receives none: its peer's read does.
@@ -579,6 +631,31 @@ pub struct Report {
     /// takes no CRC at land ([`AgentConfig::chunk_crc`]); a device checksum is the caller's to
     /// check where the bytes landed.
     pub armed_sums: Vec<Option<Sum>>,
+    /// Of a request with [`Verify::Deferred`]: the sum each destination descriptor of bytes
+    /// landed with, in the destination's order; empty for other requests.
+    pub sums: Vec<LandedSum>,
+}
+
+impl Report {
+    /// The entries of [`Self::sums`] whose descriptor landed with a sum other than the one it was
+    /// expected to have: those that have an expected sum.
+    pub fn mismatches(&self) -> Vec<LandedSum> {
+        (self.sums.iter())
+            .filter(|s| s.expected.is_some_and(|e| e != s.got))
+            .copied()
+            .collect()
+    }
+}
+
+/// The sum destination descriptor `desc` of a request with [`Verify::Deferred`] landed with
+/// (`got`: a CRC-32C where its bytes are in host memory, a file or an object, a device checksum in
+/// device memory), and the sum it was expected to have, if its list or its source's had one over
+/// the same bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LandedSum {
+    pub desc: usize,
+    pub got: Sum,
+    pub expected: Option<Sum>,
 }
 
 /// What one backend's batches of a request did: how many ran, their destinations' bytes, and
@@ -597,6 +674,10 @@ pub struct HopReport {
 struct HopClock {
     hops: Mutex<Vec<HopReport>>,
     ring_wait_s: Mutex<f64>,
+    /// The bytes a transform's source descriptors held, once read.
+    source_bytes: AtomicU64,
+    /// The sums of a request with [`Verify::Deferred`], in the order they were taken.
+    sums: Mutex<Vec<LandedSum>>,
 }
 
 impl HopClock {
@@ -738,6 +819,11 @@ pub struct AgentConfig {
     /// moves an HBM backend keeps in flight per device; at least 1; default
     /// [`RING_SLOTS_PER_DEVICE`].
     pub ring_slots_per_device: u64,
+    /// The most bytes the agent has pulled over tcp from one peer and not landed, over all its
+    /// reads: a pull asks a peer for the bytes of a part of itself only once the window has room
+    /// for them, in the order the peer's arms are made, and a descriptor longer than the window
+    /// is pulled in parts of at most the window. At least 1 KiB; default `None`, no bound.
+    pub tcp_window_bytes: Option<u64>,
 }
 
 impl Default for AgentConfig {
@@ -755,6 +841,7 @@ impl Default for AgentConfig {
             nics: None,
             chunk_crc: true,
             ring_slots_per_device: RING_SLOTS_PER_DEVICE,
+            tcp_window_bytes: None,
         }
     }
 }
@@ -871,6 +958,9 @@ struct WriteRec {
 /// device it allocated it for, if one did: the key of a ring of the agent's own.
 type NodeSlot = (Option<u32>, u64, Option<(String, u32)>);
 
+/// Slot bytes and a NUMA node, if any: the key of a transform's ring of source bytes.
+type ScratchSlot = (u64, Option<u32>);
+
 /// A device's NUMA node and id, each if known: what a request's ring of the agent's own is for.
 type NodeDevice = (Option<u32>, Option<u32>);
 
@@ -907,6 +997,8 @@ struct Inner {
     /// holds them.
     own_rings: Mutex<HashMap<NodeSlot, Arc<Ring>>>,
     named_rings: Mutex<HashMap<(u64, u64), Weak<Ring>>>,
+    /// The rings a transform's source bytes land in, by slot bytes and node.
+    xform_scratch: Mutex<HashMap<ScratchSlot, Arc<Ring>>>,
 }
 
 impl Drop for Inner {
@@ -944,8 +1036,16 @@ fn local_agent(peer: &Peer) -> Result<Arc<Inner>> {
 #[derive(Clone)]
 pub struct Agent(Arc<Inner>);
 
+/// The error of a failed connect or warm-up to the data server at `addr`.
+fn tcp_failed(addr: &str) -> impl Fn(PullError) -> Error + '_ {
+    move |e| match e {
+        PullError::Io(e) => Error::PeerFailed(format!("{addr}: {e}")),
+        e => e.into(),
+    }
+}
+
 /// Random bytes from the kernel.
-fn random<const N: usize>() -> [u8; N] {
+pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     let mut at = 0;
     while at < N {
@@ -992,6 +1092,11 @@ impl Agent {
                 "ring_slots_per_device of 0: a ring holds a slot a device at least".into(),
             ));
         }
+        if let Some(w) = cfg.tcp_window_bytes.filter(|&w| w < 1024) {
+            return Err(Error::Invalid(format!(
+                "tcp_window_bytes of {w}: a window holds 1 KiB at least"
+            )));
+        }
         let nics = cfg
             .nics
             .unwrap_or_else(|| topology.nics().cloned().collect());
@@ -1018,6 +1123,10 @@ impl Agent {
             .map(|a| a.ip())
             .filter(|ip| !ip.is_unspecified());
         let client = ChunkClient::bound(tcp_streams, bind).with_nics(nics.clone());
+        let client = match cfg.tcp_window_bytes {
+            Some(bytes) => client.with_window(bytes),
+            None => client,
+        };
         let tcp: Arc<dyn Backend> = Arc::new(TcpBackend::new(client.clone(), cfg.chunk_crc));
         if !cfg.chunk_crc {
             eprintln!(
@@ -1069,6 +1178,7 @@ impl Agent {
                 ring_slots_per_device: cfg.ring_slots_per_device,
                 own_rings: Mutex::default(),
                 named_rings: Mutex::default(),
+                xform_scratch: Mutex::default(),
             }
         });
         agents().lock().unwrap().insert(uid, Arc::downgrade(&inner));
@@ -1424,6 +1534,17 @@ impl Agent {
         Ok(self.register_mem(kind, 0, len, None, object, None, None, None, Box::new(())))
     }
 
+    /// [`Self::register_object`] of each of `objects`, a url and its `bytes`, in order, with
+    /// their lookups run at once, up to 64: for the many keys of many servers that one request
+    /// reads.
+    #[cfg(feature = "gcs")]
+    pub async fn register_objects(&self, objects: &[(&str, Option<u64>)]) -> Result<Vec<Region>> {
+        use futures::{StreamExt, TryStreamExt};
+        let registering = futures::stream::iter(objects);
+        let registered = registering.map(|&(url, bytes)| self.register_object(url, bytes));
+        registered.buffered(64).try_collect().await
+    }
+
     /// Registers `bytes`, owned by the region.
     pub fn register_vec(&self, mut bytes: Vec<u8>) -> Region {
         let (ptr, len) = (bytes.as_mut_ptr(), bytes.len() as u64);
@@ -1466,11 +1587,32 @@ impl Agent {
             .data
             .as_ref()
             .ok_or_else(|| Error::Invalid(format!("{} serves no reads", peer.name)))?;
-        let failed = |e| match e {
-            PullError::Io(e) => Error::PeerFailed(format!("{addr}: {e}")),
-            e => e.into(),
-        };
-        self.0.client.connect(addr).await.map_err(failed)
+        self.0.client.connect(addr).await.map_err(tcp_failed(addr))
+    }
+
+    /// Brings the streams to `peer` up to speed before the first request that uses them: opens
+    /// them as [`Self::connect`] does, then carries traffic over each, taking the peer's warm-up
+    /// arm and discarding the bytes, until the stream has carried `bytes_per_stream` bytes or
+    /// `seconds` have passed, whichever is first, checked after each request of
+    /// [`crate::tcp::WARM_REQUEST_BYTES`]: so a stream carries at least one request, and the
+    /// call ends within about a request of its bound. Returns the bytes carried over all the
+    /// streams and the seconds it took. The warm-up arm takes none of the peer's grants, and
+    /// its bytes are counted in no [`Stats`]. A peer of this process needs none.
+    pub async fn warm_up(
+        &self,
+        peer: &Peer,
+        bytes_per_stream: u64,
+        seconds: f64,
+    ) -> Result<Warmed> {
+        check_wire(peer.wire, &peer.name)?;
+        if peer.process == process() {
+            return Ok(Warmed::default());
+        }
+        let no_reads = || Error::Invalid(format!("{} serves no reads", peer.name));
+        let addr = peer.data.as_ref().ok_or_else(no_reads)?;
+        let warm = peer.warm.ok_or_else(no_reads)?;
+        let warmed = self.0.client.warm_up(addr, warm, bytes_per_stream, seconds);
+        warmed.await.map_err(tcp_failed(addr))
     }
 
     /// Grants a peer reads (or writes) of `descs`; with [`ExposeOpts::pending`], reads of each
@@ -1486,7 +1628,7 @@ impl Agent {
         } else {
             self.0.resolve(descs)?
         };
-        let sums: Vec<Option<Sum>> = descs.0.iter().map(|d| d.sum).collect();
+        let sums = sums_of(&descs.0);
         let deadline = Instant::now() + opts.timeout;
         self.0.grant(
             &descs.0,
@@ -1649,6 +1791,7 @@ impl Inner {
                 .collect(),
             wire: WIRE_VERSION,
             arm_watch: true,
+            warm: self.data.as_ref().map(ChunkServer::warm_token),
             backends: (self.backends.lock().unwrap().iter())
                 .filter_map(|b| b.address().map(|a| (b.name().to_string(), a)))
                 .collect(),
@@ -1686,40 +1829,36 @@ impl Inner {
         out
     }
 
-    /// The spans of `descs`, each inside a live region, all of one kind.
+    /// The spans of the blocks of `descs`, each inside a live region, all of one kind.
     fn resolve(&self, descs: &DescList) -> Result<Vec<Span>> {
         let regions = self.regions.lock().unwrap();
-        let spans = descs
-            .0
-            .iter()
-            .map(|d| {
-                let mem = regions
-                    .get(&d.region.0)
-                    .and_then(Weak::upgrade)
-                    .ok_or_else(|| Error::Invalid(format!("unknown region {}", d.region.0)))?;
-                if d.offset.checked_add(d.len).is_none_or(|end| end > mem.len) {
-                    return Err(Error::Invalid(format!(
-                        "{}+{} is outside region {} of {} bytes",
-                        d.offset, d.len, d.region.0, mem.len
-                    )));
-                }
-                if let Some(p) = mem.piece.filter(|_| d.len > 0) {
-                    if d.offset / p != (d.offset + d.len - 1) / p {
+        let mut spans = Vec::new();
+        for d in &descs.0 {
+            let mem = regions
+                .get(&d.region.0)
+                .and_then(Weak::upgrade)
+                .ok_or_else(|| Error::Invalid(format!("unknown region {}", d.region.0)))?;
+            // Before any block is made: the entry's blocks are bounded by its region.
+            d.check_shape(mem.len)?;
+            spans.reserve(d.count as usize);
+            for block in d.blocks() {
+                if let Some(p) = mem.piece.filter(|_| block.len > 0) {
+                    if block.offset / p != (block.offset + block.len - 1) / p {
                         return Err(Error::Invalid(format!(
                             "{}+{} crosses a {p}-byte piece of region {}",
-                            d.offset, d.len, d.region.0
+                            block.offset, block.len, d.region.0
                         )));
                     }
                 }
                 let span = Span {
-                    mem,
-                    offset: d.offset,
-                    len: d.len,
+                    mem: mem.clone(),
+                    offset: block.offset,
+                    len: block.len,
                 };
                 direct_aligned(&span)?;
-                Ok(span)
-            })
-            .collect::<Result<Vec<_>>>()?;
+                spans.push(span);
+            }
+        }
         if spans.windows(2).any(|w| w[0].kind() != w[1].kind()) {
             return Err(Error::Invalid(
                 "a descriptor list of two kinds of memory".into(),
@@ -2109,6 +2248,11 @@ impl Inner {
     /// Binds descriptor `desc` of `grant`, a grant of this agent's [`Self::expose_pending`], to
     /// `at` and arms it with `sum`, if given, as [`Self::landed`] arms one.
     fn land(&self, grant: &Grant, desc: usize, at: &Desc, sum: Option<Sum>) -> Result<()> {
+        if at.count != 1 {
+            return Err(Error::Invalid(
+                "a strided descriptor binds no one descriptor".into(),
+            ));
+        }
         let span = self.resolve(&DescList(vec![*at]))?.remove(0);
         let mut grants = self.grants.lock().unwrap();
         let rec = pending_rec(&mut grants, grant, &[desc])?;
@@ -2285,14 +2429,19 @@ impl Inner {
                 "only a read of copies has descriptors held or a source stall".into(),
             ));
         }
+        if let Some(transform) = &opts.transform {
+            return self.plan_transform(src, dst, opts, transform.clone());
+        }
         match (src, dst) {
             (Side::Local(s), Side::Local(d)) => {
                 let (from, to) = (self.resolve(&s)?, self.resolve_writable(&d)?);
-                let src_sums: Vec<Option<Sum>> = (s.0.iter().zip(&from))
-                    .map(|(s, f)| s.sum.or(f.known_crc32c().map(Sum::Crc32c)))
+                let src_sums: Vec<Option<Sum>> = (sums_of(&s.0).into_iter().zip(&from))
+                    .map(|(s, f)| s.or(f.known_crc32c().map(Sum::Crc32c)))
                     .collect();
+                let (src_lens, dst_lens, kind) = (lens(&from), lens(&to), kind_of(&to));
                 let from = from.into_iter().map(Source::Local).collect();
                 let (moves, checks) = pair(from, &src_sums, to, &sums_of(&d.0))?;
+                let checks = marked(verify, &src_lens, &dst_lens, kind, checks)?;
                 let route = self.route(moves, checks, opts)?;
                 Ok(Plan::Batch {
                     route,
@@ -2337,9 +2486,17 @@ impl Inner {
                 self.tcp_read(parts, d, opts)
             }
             (Side::Copies(sources), Side::Local(d)) => {
+                if verify == Verify::Deferred {
+                    return Err(Error::Invalid("a read of copies is not deferred".into()));
+                }
                 self.copies(sources, d, opts).map(Plan::Copies)
             }
             (Side::Local(s), Side::Remote(peer, g)) => {
+                if verify == Verify::Deferred {
+                    return Err(Error::Invalid(
+                        "a write into a peer's grant is checked by the peer, not deferred".into(),
+                    ));
+                }
                 check_grant(&peer, &g, true)?;
                 let from = self.resolve(&s)?;
                 let glens: Vec<u64> = g.descs.iter().map(|x| x.len).collect();
@@ -2408,7 +2565,9 @@ impl Inner {
         }
         let src_lens: Vec<u64> = srcs.iter().map(Source::len).collect();
         let dst_lens = lens(&to);
+        let kind = kind_of(&to);
         let (moves, checks) = pair(srcs, &src_sums, to, &sums_of(&d.0))?;
+        let checks = marked(opts.verify, &src_lens, &dst_lens, kind, checks)?;
         // A source descriptor its grant has no sum of has the sum its arm was made with
         // reported, a pending grant's arm-time sum, and is checked against it where neither list
         // has a sum of it: a CRC-32C where its bytes are in host memory, which an agent that takes
@@ -2420,7 +2579,7 @@ impl Inner {
             .map(|i| {
                 let moves = at(i)..at(i + 1);
                 let covered = checks.iter().any(|c| c.moves == moves);
-                let checked = self.chunk_crc && !covered;
+                let checked = self.chunk_crc && !covered && opts.verify == Verify::Sums;
                 ArmCheck {
                     desc: i,
                     moves,
@@ -2487,13 +2646,32 @@ impl Inner {
                 src_sums.push(s.sum);
             }
         }
+        let src_lens: Vec<u64> = srcs.iter().map(Source::len).collect();
+        let dst_lens = lens(&to);
         let (moves, checks) = pair(srcs, &src_sums, to, &sums_of(&d.0))?;
-        let route = Route::Direct(self.moves_by(backend, moves, checks, opts.verify)?);
+        let checks = marked(opts.verify, &src_lens, &dst_lens, kind, checks)?;
+        let mut moves = self.moves_by(backend, moves, checks, opts.verify)?;
+        // A deferred read has the sums the lends were armed with reported, which a backend that
+        // takes them as it pulls tells ([`Completion::armed_sum`]), as the expected sums of the
+        // descriptors that have none.
+        let mut armed = 0;
+        if opts.verify == Verify::Deferred {
+            let pieces = pieces(&src_lens, &dst_lens)?;
+            let at = |i: usize| pieces.partition_point(|p| p.src < i);
+            moves.arm_checks = (0..src_lens.len())
+                .map(|i| ArmCheck {
+                    desc: i,
+                    moves: at(i)..at(i + 1),
+                    checked: false,
+                })
+                .collect();
+            armed = src_lens.len();
+        }
         let notify_to = parts.into_iter().map(|(p, _)| p).collect();
         Ok(Plan::Batch {
-            route,
+            route: Route::Direct(moves),
             notify_to,
-            armed: 0,
+            armed,
         })
     }
 
@@ -2571,7 +2749,9 @@ impl Inner {
     /// side, and holds the bytes of no more than one descriptor with a sum. A device checksum is
     /// checked once its runs' chunks have all landed in device memory, as the sum of theirs; a
     /// CRC-32C once its runs have landed in host memory, or as the CRC of their chunks where
-    /// they landed in their slots, in order.
+    /// they landed in their slots, in order. Into device memory, consecutive chunks that are whole
+    /// moves shorter than [`GATHER_BYTES`] share a slot, a group, whose hops are one batch each, a
+    /// move for each chunk.
     fn hops(
         self: &Arc<Self>,
         pair: Pair,
@@ -2607,8 +2787,31 @@ impl Inner {
             )));
         }
         let verify = opts.verify;
+        // Under Deferred, a descriptor's landed sum is taken of its own moves, which the runs
+        // below hold several of: the runs span descriptors, and the second hop of a chunk moves
+        // each descriptor's bytes as a move of its own.
+        let deferred = verify == Verify::Deferred;
+        let landed = deferred.then(|| {
+            let dsts: Vec<Span> = moves.iter().map(|m| m.dst.clone()).collect();
+            (dsts, checks.clone())
+        });
         // From here on, each move is a run of the request's moves.
-        let (moves, checks, held) = coalesced(moves, checks, &mut arms);
+        let (moves, checks, held) =
+            coalesced(moves, if deferred { Vec::new() } else { checks }, &mut arms);
+        let pieces = landed.map(|(dsts, checks)| {
+            let first = held
+                .iter()
+                .scan(0, |at, &n| {
+                    *at += n;
+                    Some(*at - n)
+                })
+                .collect();
+            Box::new(Pieces {
+                first,
+                dsts,
+                checks,
+            })
+        });
         // A CRC-32C is checked where its bytes land in host memory: in their destination if that
         // is host memory, else in the slots their chunks pass through.
         let mut slot_crc = vec![false; moves.len()];
@@ -2639,10 +2842,26 @@ impl Inner {
             Source::Local(s) if s.kind() == MemKind::Device => (s.mem.node(), s.mem.device),
             _ => (None, None),
         };
-        // A ring of the agent's own has slots of the longest chunk cut ([`ring_slot`]); a ring
-        // named, of `chunk` bytes.
+        // Moves into device memory that are shorter than `gather` bytes share slots, in groups of
+        // consecutive moves up to that many bytes, not one slot and one program a move. Moves
+        // out of device memory are programs of their own, and are not grouped.
+        let from_device = moves
+            .iter()
+            .any(|m| matches!(&m.src, Source::Local(s) if s.kind() == MemKind::Device));
+        let gather = (to == MemKind::Device && !from_device).then(|| GATHER_BYTES.min(chunk));
+        // A ring of the agent's own has slots of the longest chunk cut ([`ring_slot`]), or of the
+        // bytes the shorter moves into one region share; a ring named, of `chunk` bytes.
         let longest = (moves.iter()).map(|m| m.dst.len().min(chunk)).max();
-        let slot = longest.map_or(chunk, |n| ring_slot(n).min(chunk));
+        let mut by_region: HashMap<u64, u64> = HashMap::new();
+        for m in &moves {
+            *by_region.entry(m.dst.mem.id).or_default() += m.dst.len();
+        }
+        let most = by_region.values().copied().max().unwrap_or(0);
+        let shared = match (longest, gather) {
+            (Some(n), Some(g)) if n < g => Some(n.max(g.min(most))),
+            _ => longest,
+        };
+        let slot = shared.map_or(chunk, |n| ring_slot(n).min(chunk));
         let mut rings: Vec<Arc<Ring>> = Vec::new();
         if opts.ring.is_some() {
             let ring = self.ring(opts.ring, chunk, None, None)?;
@@ -2690,19 +2909,47 @@ impl Inner {
                 });
             }
         }
-        // Chunks take their slots in turn, a chunk of each device's region in turn, so that the
+        // A group is consecutive chunks that are each a whole move of whole pages (so that each
+        // is page-aligned in the slot, as direct I/O and DMA need), of one region and one ring,
+        // whose bytes fit a slot of the ring up to the gather bound.
+        let mut groups: Vec<Vec<Chunk>> = Vec::new();
+        for c in chunks {
+            let paged = |x: &Chunk| x.dst.len().is_multiple_of(pool::PAGE as u64);
+            let fits = |g: &Vec<Chunk>| {
+                let first = &g[0];
+                let bytes = g.iter().map(|x| x.dst.len()).sum::<u64>() + c.dst.len();
+                gather.is_some_and(|bound| bytes <= bound.min(rings[c.ring].slot))
+                    && [first.of, c.of].iter().all(|&k| per_move[k] == 1)
+                    && g.iter().all(paged)
+                    && paged(&c)
+                    && first.ring == c.ring
+                    && Arc::ptr_eq(&first.dst.mem, &c.dst.mem)
+            };
+            match groups.last_mut() {
+                Some(g) if fits(g) => g.push(c),
+                _ => groups.push(vec![c]),
+            }
+        }
+        // Groups take their slots in turn, a group of each device's region in turn, so that the
         // devices' hops run at once; a peer's grant is read in its order, as a peer lends device
         // memory in its order.
         if moves.iter().all(|m| matches!(m.src, Source::Local(_))) {
-            chunks = interleaved(chunks, |c| match &c.src {
+            groups = interleaved(groups, |g| match &g[0].src {
                 Source::Local(s) if s.kind() == MemKind::Device => s.mem.id,
-                _ => c.dst.mem.id,
+                _ => g[0].dst.mem.id,
             });
+        }
+        let mut ranges = Vec::with_capacity(groups.len());
+        let mut chunks = Vec::new();
+        for g in groups {
+            ranges.push(chunks.len()..chunks.len() + g.len());
+            chunks.extend(g);
         }
         Ok(Hops {
             first,
             second,
             chunks,
+            groups: ranges,
             dsts: moves.into_iter().map(|m| m.dst).collect(),
             checks,
             arms,
@@ -2710,6 +2957,7 @@ impl Inner {
             slot_crc,
             per_move,
             held,
+            pieces,
             rings,
             verify,
         })
@@ -2844,13 +3092,21 @@ impl Inner {
             id,
             moves: moves.clone(),
             deadline,
+            deferred: verify == Verify::Deferred,
         };
         let reported = progress.clone();
         backend.post(batch, Completion { tx, progress });
         let check = || {
             let dst = |k: usize| &moves[k].dst;
-            check_sums(dst, checks, verify, &reported, backend.name())?;
             let arm = reported.arm_sums.lock().unwrap().clone();
+            if verify == Verify::Deferred {
+                let armed = (arm_checks.iter())
+                    .filter_map(|a| Some((a.moves.clone(), *arm.get(&a.moves.start)?)));
+                let checks = with_armed(checks, armed, |k| dst(k).kind());
+                check_sums(dst, &checks, verify, &reported, backend.name())?;
+            } else {
+                check_sums(dst, checks, verify, &reported, backend.name())?;
+            }
             let mut by_desc = reported.desc_arm_sums.lock().unwrap();
             for a in arm_checks {
                 if let Some(&sum) = arm.get(&a.moves.start) {
@@ -2896,9 +3152,9 @@ impl Inner {
         }
     }
 
-    /// Runs the chunks of `h` at once, as many moving as the ring has slots, until they have all
-    /// landed, one fails, `deadline` or `cancel`; then checks the sums of their descriptors.
-    /// Every chunk has ended when this returns.
+    /// Runs the groups of chunks of `h` at once, as many moving as the ring has slots, until they
+    /// have all landed, one fails, `deadline` or `cancel`; then checks the sums of their
+    /// descriptors. Every chunk has ended when this returns.
     async fn run_hops(
         &self,
         h: &Hops,
@@ -2913,29 +3169,43 @@ impl Inner {
         let dsums: Mutex<HashMap<usize, Option<[u32; 2]>>> = Mutex::default();
         // Per move whose CRC-32C is taken in the slots, its chunks' (offset, length, CRC).
         let crcs: Mutex<HashMap<usize, Vec<ChunkCrc>>> = Mutex::default();
-        let runs = h.chunks.iter().map(|c| {
+        // Under Deferred, what the second hop took of the parts of each piece.
+        let part_sums: Mutex<HashMap<usize, Vec<PartSum>>> = Mutex::default();
+        let runs = h.groups.iter().map(|g| {
             let mut stopped = stopped.clone();
-            let (stop, failed, landed, dsums, crcs, progress) =
-                (&stop, &failed, &landed, &dsums, &crcs, &progress);
+            let (stop, failed, landed, dsums, crcs, progress, part_sums) = (
+                &stop, &failed, &landed, &dsums, &crcs, &progress, &part_sums,
+            );
             async move {
-                match self.run_chunk(h, c, deadline, progress, &mut stopped).await {
-                    Ok(ChunkSums { crc, dsum }) => {
-                        if let Some(crc) = crc {
-                            let part = (c.at, c.dst.len() as usize, crc);
-                            crcs.lock().unwrap().entry(c.of).or_default().push(part);
-                        }
-                        let mut d = dsums.lock().unwrap();
-                        let lanes = d.entry(c.of).or_insert(Some([0, 0]));
-                        *lanes = match (*lanes, dsum) {
-                            (Some([a, b]), Some([x, y])) => {
-                                Some([a.wrapping_add(x), b.wrapping_add(y)])
+                let group = &h.chunks[g.clone()];
+                match self
+                    .run_group(h, group, deadline, progress, &mut stopped)
+                    .await
+                {
+                    Ok(sums) => {
+                        for (c, ChunkSums { crc, dsum, parts }) in group.iter().zip(sums) {
+                            for p in parts {
+                                let mut by = part_sums.lock().unwrap();
+                                by.entry(p.piece).or_default().push(p);
                             }
-                            _ => None,
-                        };
-                        drop(d);
-                        progress.bytes.fetch_add(c.dst.len(), Ordering::Relaxed);
-                        if landed[c.of].fetch_add(1, Ordering::AcqRel) + 1 == h.per_move[c.of] {
-                            progress.moves.fetch_add(h.held[c.of], Ordering::Relaxed);
+                            if let Some(crc) = crc {
+                                let part = (c.at, c.dst.len() as usize, crc);
+                                crcs.lock().unwrap().entry(c.of).or_default().push(part);
+                            }
+                            let mut d = dsums.lock().unwrap();
+                            let lanes = d.entry(c.of).or_insert(Some([0, 0]));
+                            *lanes = match (*lanes, dsum) {
+                                (Some([a, b]), Some([x, y])) => {
+                                    Some([a.wrapping_add(x), b.wrapping_add(y)])
+                                }
+                                _ => None,
+                            };
+                            drop(d);
+                            progress.bytes.fetch_add(c.dst.len(), Ordering::Relaxed);
+                            let done = landed[c.of].fetch_add(1, Ordering::AcqRel) + 1;
+                            if done == h.per_move[c.of] {
+                                progress.moves.fetch_add(h.held[c.of], Ordering::Relaxed);
+                            }
                         }
                     }
                     Err(e) => {
@@ -2961,6 +3231,10 @@ impl Inner {
         if let Some(e) = failed.lock().unwrap().take() {
             return Err(e);
         }
+        if let Some(p) = &h.pieces {
+            let by_piece = std::mem::take(&mut *part_sums.lock().unwrap());
+            return self.deferred_sums(h, p, by_piece, &progress.desc_arm_sums);
+        }
         // What the moves landed, each move's as one batch's backend would report it.
         let whole = Progress::default();
         *whole.crcs.lock().unwrap() = (crcs.lock().unwrap().drain())
@@ -2985,38 +3259,90 @@ impl Inner {
                     desc: a.desc,
                     sum,
                     moves: a.moves.clone(),
+                    expected: true,
                 })
             })
             .collect();
         check_sums(|k| &h.dsts[k], &armed, h.verify, &whole, h.first.name())
     }
 
-    /// Moves chunk `c` of `h` into a slot of the ring, once one is free, and on from the slot
-    /// into its destination; what the hops took of its bytes. The slot goes back once the second
-    /// hop has ended.
-    async fn run_chunk(
+    /// Records the sum each destination descriptor of `h` landed with ([`Verify::Deferred`]), from
+    /// what its second hop took of the parts `by_piece` of each piece, `p`.
+    fn deferred_sums(
         &self,
         h: &Hops,
-        c: &Chunk,
+        p: &Pieces,
+        by_piece: HashMap<usize, Vec<PartSum>>,
+        armed: &Mutex<HashMap<usize, Sum>>,
+    ) -> Result<()> {
+        let whole = Progress::default();
+        let (mut crcs, mut dsums) = (HashMap::new(), HashMap::new());
+        let by_desc = armed.lock().unwrap().clone();
+        for (piece, mut parts) in by_piece {
+            parts.sort_unstable_by_key(|s| s.at);
+            if parts.iter().all(|s| s.crc.is_some()) {
+                let each = parts
+                    .iter()
+                    .map(|s| (s.len as usize, s.crc.expect("checked")));
+                crcs.insert(piece, crate::sums::crc32c_concat(each));
+            }
+            let lanes = parts.iter().map(|s| s.dsum).collect::<Option<Vec<_>>>();
+            if let Some(lanes) = lanes {
+                let sum = |lane: usize| lanes.iter().fold(0u32, |a, l| a.wrapping_add(l[lane]));
+                dsums.insert(piece, [sum(0), sum(1)]);
+            }
+        }
+        *whole.crcs.lock().unwrap() = crcs;
+        *whole.dsums.lock().unwrap() = dsums;
+        // An arm's runs are pieces from the first piece of its first run to that of the run past
+        // its last.
+        let arms = (h.arms.iter()).filter_map(|a| {
+            let end = p.first.get(a.moves.end).copied();
+            let pieces = p.first[a.moves.start]..end.unwrap_or(p.dsts.len());
+            Some((pieces, *by_desc.get(&a.desc)?))
+        });
+        let checks = with_armed(&p.checks, arms, |k| p.dsts[k].kind());
+        check_sums(|k| &p.dsts[k], &checks, h.verify, &whole, h.second.name())
+    }
+
+    /// Moves chunks `cs` of `h`, which share one slot of the ring, into it once one is free, each
+    /// into its part of the slot in one batch of the first backend, and on from the slot into their
+    /// destinations in one batch of the second; what the hops took of each chunk's bytes, in order.
+    /// A chunk whose arm's sum is not the CRC-32C of its bytes fails the group before any of it
+    /// moves on. The slot goes back once the second hop has ended.
+    async fn run_group(
+        &self,
+        h: &Hops,
+        cs: &[Chunk],
         deadline: Instant,
         progress: &Progress,
         cancel: &mut watch::Receiver<bool>,
-    ) -> Result<ChunkSums> {
+    ) -> Result<Vec<ChunkSums>> {
         let t0 = Instant::now();
         let slot = tokio::select! {
-            s = h.rings[c.ring].take() => s,
+            s = h.rings[cs[0].ring].take() => s,
             () = tokio::time::sleep_until(deadline) => return Err(Error::Deadline),
             () = cancelled(cancel) => return Err(Error::Cancelled),
         };
         let waited = t0.elapsed().as_secs_f64();
         let _ = REQUEST_HOPS.try_with(|c| *c.ring_wait_s.lock().unwrap() += waited);
-        let mid = slot.span(c.dst.len());
+        let whole = slot.span(cs.iter().map(|c| c.dst.len()).sum());
+        let mut at = 0;
+        let mids: Vec<Span> = (cs.iter())
+            .map(|c| {
+                let part = whole.part(at, c.dst.len());
+                at += c.dst.len();
+                part
+            })
+            .collect();
         let into = Moves {
             backend: h.first.clone(),
-            moves: vec![Move {
-                src: c.src.clone(),
-                dst: mid.clone(),
-            }],
+            moves: (cs.iter().zip(&mids))
+                .map(|(c, mid)| Move {
+                    src: c.src.clone(),
+                    dst: mid.clone(),
+                })
+                .collect(),
             checks: Vec::new(),
             verify: h.verify,
             arm_checks: Vec::new(),
@@ -3024,34 +3350,54 @@ impl Inner {
         let slotted: Arc<Progress> = Arc::default();
         self.run_batch(&into, deadline, slotted.clone(), cancel)
             .await?;
-        let crc = h.slot_crc[c.of].then(|| {
-            let taken = slotted.crcs.lock().unwrap().get(&0).copied();
-            // SAFETY: the slot is the chunk's alone, and its first hop has ended.
-            taken.unwrap_or_else(|| crc32c::crc32c(unsafe { mid.bytes() }))
-        });
-        if let Some(a) = h.arm_of[c.of].map(|i| &h.arms[i]) {
-            let armed = slotted.arm_sums.lock().unwrap().get(&0).copied();
-            if let Some(sum) = armed {
-                progress.desc_arm_sums.lock().unwrap().insert(a.desc, sum);
-            }
-            // A descriptor of this chunk alone is checked by its arm's CRC-32C here, in its
-            // slot, before it moves on: a corrupt one never lands.
-            if let (Some(want @ Sum::Crc32c(_)), Some(got)) = (armed, crc) {
-                if a.checked && in_slot(h, a) && want != Sum::Crc32c(got) {
-                    return Err(Error::Integrity {
-                        desc: a.desc,
-                        expected: want,
-                        got: Sum::Crc32c(got),
-                    });
+        let mut crcs = Vec::with_capacity(cs.len());
+        for (j, (c, mid)) in cs.iter().zip(&mids).enumerate() {
+            let crc = h.slot_crc[c.of].then(|| {
+                let taken = slotted.crcs.lock().unwrap().get(&j).copied();
+                // SAFETY: the slot is the group's alone, and its first hop has ended.
+                taken.unwrap_or_else(|| crc32c::crc32c(unsafe { mid.bytes() }))
+            });
+            crcs.push(crc);
+            if let Some(a) = h.arm_of[c.of].map(|i| &h.arms[i]) {
+                let armed = slotted.arm_sums.lock().unwrap().get(&j).copied();
+                if let Some(sum) = armed {
+                    progress.desc_arm_sums.lock().unwrap().insert(a.desc, sum);
                 }
+                // A descriptor of this chunk alone is checked by its arm's CRC-32C here, in its
+                // slot, before it moves on: a corrupt one never lands.
+                if let (Some(want @ Sum::Crc32c(_)), Some(got)) = (armed, crc) {
+                    if a.checked && in_slot(h, a) && want != Sum::Crc32c(got) {
+                        return Err(Error::Integrity {
+                            desc: a.desc,
+                            expected: want,
+                            got: Sum::Crc32c(got),
+                        });
+                    }
+                }
+            }
+        }
+        let parts: Vec<Option<Vec<Part>>> = (cs.iter())
+            .map(|c| h.pieces.as_ref().map(|p| p.parts(h.held[c.of], c)))
+            .collect();
+        // Each chunk's second hop, a move or its parts' moves, one after another; the index of the
+        // first move of each chunk's.
+        let (mut moves, mut first) = (Vec::new(), Vec::new());
+        for ((c, mid), parts) in cs.iter().zip(&mids).zip(&parts) {
+            first.push(moves.len());
+            match parts {
+                Some(parts) => moves.extend(parts.iter().map(|p| Move {
+                    src: Source::Local(mid.part(p.off, p.len)),
+                    dst: c.dst.part(p.off, p.len),
+                })),
+                None => moves.push(Move {
+                    src: Source::Local(mid.clone()),
+                    dst: c.dst.clone(),
+                }),
             }
         }
         let on = Moves {
             backend: h.second.clone(),
-            moves: vec![Move {
-                src: Source::Local(mid),
-                dst: c.dst.clone(),
-            }],
+            moves,
             checks: Vec::new(),
             verify: h.verify,
             arm_checks: Vec::new(),
@@ -3060,8 +3406,24 @@ impl Inner {
         self.run_batch(&on, deadline, landed.clone(), cancel)
             .await?;
         drop(slot);
-        let dsum = landed.dsums.lock().unwrap().get(&0).copied();
-        Ok(ChunkSums { crc, dsum })
+        let crc_of = |k: usize| landed.crcs.lock().unwrap().get(&k).copied();
+        let dsum_of = |k: usize| landed.dsums.lock().unwrap().get(&k).copied();
+        let sums = (crcs.into_iter().zip(&first).zip(&parts))
+            .map(|((crc, &first), parts)| ChunkSums {
+                crc,
+                dsum: dsum_of(first),
+                parts: (parts.iter().flatten().enumerate())
+                    .map(|(i, p)| PartSum {
+                        piece: p.piece,
+                        at: p.at,
+                        len: p.len,
+                        crc: crc_of(first + i),
+                        dsum: dsum_of(first + i),
+                    })
+                    .collect(),
+            })
+            .collect();
+        Ok(sums)
     }
 
     /// Takes a write from a peer into one of this agent's write grants: reads the peer's grant
@@ -3231,8 +3593,16 @@ fn lens(spans: &[Span]) -> Vec<u64> {
     spans.iter().map(Span::len).collect()
 }
 
+/// The sum of each block of `descs`: a plain descriptor's own, none for the blocks of a strided
+/// one.
 fn sums_of(descs: &[Desc]) -> Vec<Option<Sum>> {
-    descs.iter().map(|d| d.sum).collect()
+    descs
+        .iter()
+        .flat_map(|d| {
+            assert!(d.count == 1 || d.sum.is_none(), "{d:?} is resolved");
+            std::iter::repeat_n(d.sum, d.count as usize)
+        })
+        .collect()
 }
 
 /// The slot bytes of a ring of the agent's own for chunks of at most `longest` bytes: `longest`
@@ -3313,6 +3683,10 @@ struct SumCheck {
     desc: usize,
     sum: Sum,
     moves: Range<usize>,
+    /// Whether `sum` is one the request expects. A check that is not has a `sum` of zeros, of the
+    /// kind the descriptor's bytes are taken one of, which a request with [`Verify::Deferred`]
+    /// reports as the descriptor's landed sum.
+    expected: bool,
 }
 
 /// Whether span `b` follows on from `a` in the same region, within one piece of pinned memory.
@@ -3408,6 +3782,68 @@ fn pair(
     Ok((moves, checks))
 }
 
+/// Under [`Verify::Deferred`], `checks` of a source list of descriptors of lengths `src` moved
+/// into a destination list of lengths `dst` of memory of kind `kind` ([`pieces`]), made one over
+/// each destination descriptor of bytes, in order: the sum the descriptor was expected to have
+/// (its own, or a source descriptor's over the same bytes), else a sum of the kind taken where
+/// its bytes land, to report. Refuses a sum that is not checked where the bytes land. Other
+/// requests' checks are returned as they are.
+fn marked(
+    verify: Verify,
+    src: &[u64],
+    dst: &[u64],
+    kind: MemKind,
+    checks: Vec<SumCheck>,
+) -> Result<Vec<SumCheck>> {
+    if verify != Verify::Deferred {
+        return Ok(checks);
+    }
+    check_device_sums(kind, checks.iter().map(|c| &c.sum), Verify::Sums)?;
+    let zero = match kind {
+        MemKind::Device => Sum::Device([0, 0]),
+        _ => Sum::Crc32c(0),
+    };
+    let pieces = pieces(src, dst)?;
+    let at = |d: usize| pieces.partition_point(|p| p.dst < d);
+    let marks = (0..dst.len()).filter(|&d| at(d) < at(d + 1)).map(|desc| {
+        let moves = at(desc)..at(desc + 1);
+        match checks.iter().find(|c| c.moves == moves) {
+            Some(c) => SumCheck { desc, ..c.clone() },
+            None => SumCheck {
+                desc,
+                sum: zero,
+                moves,
+                expected: false,
+            },
+        }
+    });
+    Ok(marks.collect())
+}
+
+/// `checks` with, for each of `arms`, the moves of a source descriptor and the sum its arm was
+/// made with, that sum as the expected one of the check over the same moves that expects none, if
+/// it is of the kind taken where those moves land (`kind(k)`, of move `k`).
+fn with_armed(
+    checks: &[SumCheck],
+    arms: impl IntoIterator<Item = (Range<usize>, Sum)>,
+    kind: impl Fn(usize) -> MemKind,
+) -> Vec<SumCheck> {
+    let mut checks = checks.to_vec();
+    for (moves, sum) in arms {
+        let of = |c: &&mut SumCheck| c.moves == moves && !c.expected;
+        let landing = kind(moves.start);
+        if let Some(c) = checks
+            .iter_mut()
+            .find(of)
+            .filter(|_| checkable(landing, &sum))
+        {
+            c.sum = sum;
+            c.expected = true;
+        }
+    }
+    checks
+}
+
 /// The pieces of a source list of descriptors of lengths `src` into a destination list of
 /// lengths `dst` ([`pieces`]), each a move, and the sums the moves are checked against, as
 /// [`pair`] gives them.
@@ -3425,7 +3861,14 @@ fn paired(
     };
     let checks_of = |sums: &[Option<Sum>], ranges: Vec<Range<usize>>| -> Vec<SumCheck> {
         (sums.iter().zip(ranges).enumerate())
-            .filter_map(|(desc, (s, moves))| s.map(|sum| SumCheck { desc, sum, moves }))
+            .filter_map(|(desc, (s, moves))| {
+                s.map(|sum| SumCheck {
+                    desc,
+                    sum,
+                    moves,
+                    expected: true,
+                })
+            })
             .collect()
     };
     let mut checks = checks_of(dst_sums, moves_of(dst.len(), |p| p.dst));
@@ -3616,7 +4059,9 @@ fn check_grant(peer: &Peer, g: &Grant, write: bool) -> Result<()> {
 /// of move `k`: a CRC-32C against the CRCs of its moves combined in order, each the one its
 /// backend took as it moved the bytes, else the destination read again; a device checksum
 /// against the sum of those its backend took where its moves' bytes landed in device memory.
-/// Which sum is checked where was checked when the request was planned.
+/// Which sum is checked where was checked when the request was planned. Under
+/// [`Verify::Deferred`], each check's landed sum is recorded in the request's report and none is
+/// compared.
 fn check_sums<'a>(
     dst: impl Fn(usize) -> &'a Span,
     checks: &[SumCheck],
@@ -3659,7 +4104,15 @@ fn check_sums<'a>(
                 Sum::Device(lanes)
             }
         };
-        if got != c.sum {
+        if verify == Verify::Deferred {
+            let expected = c.expected.then_some(c.sum);
+            let landed = LandedSum {
+                desc: c.desc,
+                got,
+                expected,
+            };
+            let _ = REQUEST_HOPS.try_with(|h| h.sums.lock().unwrap().push(landed));
+        } else if got != c.sum {
             return Err(Error::Integrity {
                 desc: c.desc,
                 expected: c.sum,
@@ -3720,6 +4173,7 @@ fn arm_sum_checks<'a>(
                 desc: c.desc,
                 sum,
                 moves: c.moves.clone(),
+                expected: true,
             })
         })
         .collect()
@@ -3748,6 +4202,9 @@ struct Hops {
     first: Arc<dyn Backend>,
     second: Arc<dyn Backend>,
     chunks: Vec<Chunk>,
+    /// The chunks, in ranges, that share a slot of a ring and move in two batches, one a hop:
+    /// each a group of whole moves, or a chunk alone.
+    groups: Vec<Range<usize>>,
     /// The destinations of the moves, whole, the sums checked once their chunks have all landed,
     /// and the chunks of each move.
     dsts: Vec<Span>,
@@ -3761,8 +4218,51 @@ struct Hops {
     per_move: Vec<usize>,
     /// Per move, how many of the request's moves it holds.
     held: Vec<usize>,
+    /// Of a request with [`Verify::Deferred`], its moves as they were before they were held in
+    /// runs.
+    pieces: Option<Box<Pieces>>,
     rings: Vec<Arc<Ring>>,
     verify: Verify,
+}
+
+/// A request's moves, its pieces, before [`coalesced`] ran them together: per run, its first
+/// piece; the destination of each piece; and the checks over the pieces, one for each destination
+/// descriptor.
+struct Pieces {
+    first: Vec<usize>,
+    dsts: Vec<Span>,
+    checks: Vec<SumCheck>,
+}
+
+/// `len` bytes at `at` of a piece, `off` bytes into the chunk that holds them.
+struct Part {
+    piece: usize,
+    at: u64,
+    off: u64,
+    len: u64,
+}
+
+impl Pieces {
+    /// The parts of piece bytes that chunk `c` of a run of `held` pieces holds, in order.
+    fn parts(&self, held: usize, c: &Chunk) -> Vec<Part> {
+        let (from, to) = (c.at, c.at + c.dst.len());
+        let mut parts = Vec::new();
+        let mut start = 0u64;
+        for piece in self.first[c.of]..self.first[c.of] + held {
+            let len = self.dsts[piece].len();
+            let (lo, hi) = (start.max(from), (start + len).min(to));
+            if lo < hi {
+                parts.push(Part {
+                    piece,
+                    at: lo - start,
+                    off: lo - from,
+                    len: hi - lo,
+                });
+            }
+            start += len;
+        }
+        parts
+    }
 }
 
 /// A chunk of move `of`, `at` bytes into it, through ring `ring` of its request's.
@@ -3781,6 +4281,19 @@ type ChunkCrc = (u64, usize, u32);
 /// move's is taken there, and the device checksum where it landed in device memory, if the
 /// second hop took one.
 struct ChunkSums {
+    crc: Option<u32>,
+    dsum: Option<[u32; 2]>,
+    /// Of a request with [`Verify::Deferred`], what the second hop took of each part of a piece
+    /// the chunk holds.
+    parts: Vec<PartSum>,
+}
+
+/// The CRC-32C and the device checksum the second hop took of a part of a piece, `len` bytes at
+/// `at`.
+struct PartSum {
+    piece: usize,
+    at: u64,
+    len: u64,
     crc: Option<u32>,
     dsum: Option<[u32; 2]>,
 }
@@ -3823,6 +4336,8 @@ enum Plan {
         srcs: Vec<Span>,
     },
     Copies(copies::Copies),
+    /// A request whose source bytes pass through a transform.
+    Transform(xform::Xform),
 }
 
 struct ReqInner {
@@ -3899,8 +4414,15 @@ impl Req {
                     }
                     _ => Vec::new(),
                 };
+                let mut sums = std::mem::take(&mut *hops.sums.lock().unwrap());
+                sums.sort_by_key(|s| s.desc);
+                let source_bytes = match &req.plan {
+                    Plan::Transform(_) => hops.source_bytes.load(Ordering::Relaxed),
+                    _ => bytes,
+                };
                 Report {
                     bytes,
+                    source_bytes,
                     seconds,
                     nics,
                     sources,
@@ -3908,6 +4430,7 @@ impl Req {
                     hops: std::mem::take(&mut *hops.hops.lock().unwrap()),
                     ring_wait_s: *hops.ring_wait_s.lock().unwrap(),
                     armed_sums,
+                    sums,
                 }
             });
             req.agent.posted.fetch_sub(1, Ordering::AcqRel);
@@ -3966,7 +4489,7 @@ impl ReqInner {
                 srcs,
             } => {
                 let agent = &self.agent;
-                let sums = descs.iter().map(|d| d.sum).collect();
+                let sums = sums_of(descs);
                 let source = agent.grant(descs, srcs.clone(), sums, deadline, 1, false, false)?;
                 let msg = Ctl::Write(Box::new(WriteMsg {
                     target: target.clone(),
@@ -4017,6 +4540,7 @@ impl ReqInner {
                 let n = src_lens.len();
                 let src_sums: Vec<Option<Sum>> = grant.descs.iter().map(|d| d.sum).collect();
                 let (pieces, checks) = paired(&src_lens, &src_sums, &lens(to), dst_sums)?;
+                let checks = marked(*verify, &src_lens, &lens(to), kind_of(to), checks)?;
                 // Per source descriptor, the first of its pieces, a move each; then the pieces'
                 // count.
                 let first: Vec<usize> = (0..=n)
@@ -4087,18 +4611,26 @@ impl ReqInner {
                         .collect();
                     // A descriptor the grant has no sum of is checked against the one it was
                     // armed with, where the destination has none of its bytes and the sum is of
-                    // the memory they land in.
+                    // the memory they land in; of a deferred request, the arm's sum is the
+                    // expected one of a destination descriptor that has none.
                     for (d, l) in (at..end).zip(&lent) {
                         let moves = first[d] - lo..first[d + 1] - lo;
-                        let Some(sum) = l.sum.filter(|_| grant.descs[d].sum.is_none()) else {
+                        let deferred = *verify == Verify::Deferred;
+                        let Some(sum) = l.sum.filter(|_| deferred || grant.descs[d].sum.is_none())
+                        else {
                             continue;
                         };
+                        if deferred {
+                            run_checks = with_armed(&run_checks, [(moves, sum)], |_| kind_of(to));
+                            continue;
+                        }
                         let covered = run_checks.iter().any(|c| c.moves == moves);
                         if !covered && checkable(kind_of(to), &sum) {
                             run_checks.push(SumCheck {
                                 desc: d,
                                 sum,
                                 moves,
+                                expected: true,
                             });
                         }
                     }
@@ -4141,6 +4673,13 @@ impl ReqInner {
                 (self.agent)
                     .run_copies(c, deadline, progress, &mut cancel, state, fails)
                     .await
+            }
+            Plan::Transform(x) => {
+                let agent = &self.agent;
+                agent
+                    .run_transform(x, deadline, progress, &mut cancel)
+                    .await?;
+                Ok(x.bytes())
             }
         }
     }
@@ -4429,15 +4968,15 @@ mod tests {
     use crate::backend::{NullBackend, RegionInfo};
     use crate::tcp::MIN_STRIPE_BYTES;
 
-    const T: Duration = Duration::from_secs(30);
+    pub(super) const T: Duration = Duration::from_secs(30);
     const HOST: Pair = Pair::Local(MemKind::Host, MemKind::Host);
 
-    fn pattern(n: usize, seed: u64) -> Vec<u8> {
+    pub(super) fn pattern(n: usize, seed: u64) -> Vec<u8> {
         let mut rng = fastrand::Rng::with_seed(seed);
         (0..n).map(|_| rng.u8(..)).collect()
     }
 
-    fn listening(name: &str) -> Agent {
+    pub(super) fn listening(name: &str) -> Agent {
         let cfg = AgentConfig {
             listen: Some("127.0.0.1:0".into()),
             ..AgentConfig::default()
@@ -4446,7 +4985,7 @@ mod tests {
     }
 
     /// `region`'s bytes, read while no request writes them.
-    fn bytes_of(region: &Region) -> Vec<u8> {
+    pub(super) fn bytes_of(region: &Region) -> Vec<u8> {
         let mem = &region.0.mem;
         // SAFETY: the region's memory, which no request writes meanwhile.
         unsafe { std::slice::from_raw_parts(mem.addr as *const u8, mem.len as usize) }.to_vec()
@@ -4472,7 +5011,7 @@ mod tests {
     }
 
     /// `of`'s peer `at`; one of another process's, which `of` reaches over tcp, if `tcp`.
-    fn peer_of(of: &Agent, at: &Agent, tcp: bool) -> Peer {
+    pub(super) fn peer_of(of: &Agent, at: &Agent, tcp: bool) -> Peer {
         let mut peer = of.load_remote(&at.local_meta()).unwrap();
         if tcp {
             peer.process = !process();
@@ -4601,7 +5140,7 @@ mod tests {
     }
 
     /// Writes `bytes` into `region` at `at`, where no request moves meanwhile.
-    fn write_at(region: &Region, at: u64, bytes: &[u8]) {
+    pub(super) fn write_at(region: &Region, at: u64, bytes: &[u8]) {
         let mem = &region.0.mem;
         assert!(at + bytes.len() as u64 <= mem.len);
         let addr = (mem.addr + at as usize) as *mut u8;
@@ -4609,14 +5148,14 @@ mod tests {
         unsafe { std::slice::from_raw_parts_mut(addr, bytes.len()) }.copy_from_slice(bytes);
     }
 
-    fn pending(timeout: Duration) -> ExposeOpts {
+    pub(super) fn pending(timeout: Duration) -> ExposeOpts {
         let mut opts = ExposeOpts::read(timeout);
         opts.pending = true;
         opts
     }
 
     /// Waits until `posted` has landed `n` descriptors, or has ended.
-    async fn landing(posted: &Posted, n: usize) {
+    pub(super) async fn landing(posted: &Posted, n: usize) {
         let deadline = Instant::now() + T;
         while matches!(posted.status(), Status::InProgress { descs_done, .. } if descs_done < n) {
             assert!(Instant::now() < deadline, "{:?}", posted.status());
@@ -5471,6 +6010,30 @@ mod tests {
                 }
                 continue;
             }
+            if req[24..32] == crate::tcp::PUSH_ASK.to_le_bytes() {
+                // A subscription: its uuids follow the request, and frames of rows come back
+                // until each uuid has had its row.
+                let mut left = u64::from_le_bytes(req[0..8].try_into().unwrap()) as usize;
+                let mut uuids = vec![0u8; 8 * left];
+                down.read_exact(&mut uuids).await?;
+                if *flow.borrow() == Flow::Cut {
+                    return Ok(());
+                }
+                up.write_all(&req).await?;
+                up.write_all(&uuids).await?;
+                while left > 0 {
+                    let mut head = [0u8; 5];
+                    up.read_exact(&mut head).await?;
+                    down.write_all(&head).await?;
+                    assert_eq!(head[0], 0, "a subscription answered");
+                    let count = u32::from_le_bytes(head[1..5].try_into().unwrap()) as usize;
+                    let mut rows = vec![0u8; count * crate::tcp::WATCH_ROW_BYTES];
+                    up.read_exact(&mut rows).await?;
+                    down.write_all(&rows).await?;
+                    left -= count;
+                }
+                continue;
+            }
             let len = u64::from_le_bytes(req[32..40].try_into().unwrap());
             if len > 0 && *flow.borrow() == Flow::Hold {
                 held.fetch_add(1, Ordering::Relaxed);
@@ -5922,7 +6485,7 @@ mod tests {
 
     /// The streams `of` keeps for waits for arms at `at`'s data server: as many as it held at
     /// once.
-    fn wait_streams(of: &Agent, at: &Peer) -> usize {
+    pub(super) fn wait_streams(of: &Agent, at: &Peer) -> usize {
         of.0.client.wait_streams(at.data.as_deref().unwrap())
     }
 
@@ -8534,6 +9097,52 @@ mod tests {
         let hops: Vec<_> = report.hops.iter().map(|h| h.backend.as_str()).collect();
         assert_eq!(hops, ["tcp"]);
         assert!(bytes_of(&host) == pattern(n, 22));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn moves_into_device_memory_shorter_than_the_gather_bound_share_slots_up_to_it() {
+        let (blocks, block) = (600usize, 4096usize);
+        let (a, hbm) = with_device("a", blocks * block);
+        // Blocks at twice their length apart: no two follow on, so each is a move of its own.
+        let all = pattern(2 * blocks * block, 31);
+        let src = a.register_vec(all.clone());
+        let apart = |len: usize, count: usize| {
+            let descs = (0..count).map(|i| src.desc((2 * i * len) as u64, len as u64));
+            DescList(descs.collect())
+        };
+        let want: Vec<u8> = (0..blocks)
+            .flat_map(|i| all[2 * i * block..(2 * i + 1) * block].to_vec())
+            .collect();
+        let dst = cut(&hbm, block as u64, false);
+        let req = a.request(
+            Side::Local(apart(block, blocks)),
+            Side::Local(dst),
+            ReqOpts::new(T),
+        );
+        let report = req.unwrap().post().unwrap().done().await.unwrap();
+        assert!(device_bytes(&hbm) == want);
+        // 600 blocks of 4 KiB, 256 to a slot of the bound: three batches of each hop, not 600.
+        let hops: Vec<_> = (report.hops.iter())
+            .map(|h| (h.backend.as_str(), h.batches, h.bytes))
+            .collect();
+        let bytes = (blocks * block) as u64;
+        assert_eq!(hops, [("memcpy", 3, bytes), ("fake-device", 3, bytes)]);
+        // Moves of the bound or more are a chunk each.
+        let big = GATHER_BYTES as usize;
+        let (a, hbm) = with_device("b", 4 * big);
+        let src = a.register_vec(pattern(8 * big, 32));
+        let spread = DescList(
+            (0..4)
+                .map(|i| src.desc((2 * i * big) as u64, big as u64))
+                .collect(),
+        );
+        let dst = cut(&hbm, big as u64, false);
+        let req = a.request(Side::Local(spread), Side::Local(dst), ReqOpts::new(T));
+        let report = req.unwrap().post().unwrap().done().await.unwrap();
+        let hops: Vec<_> = (report.hops.iter())
+            .map(|h| (h.backend.as_str(), h.batches))
+            .collect();
+        assert_eq!(hops, [("memcpy", 4), ("fake-device", 4)]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

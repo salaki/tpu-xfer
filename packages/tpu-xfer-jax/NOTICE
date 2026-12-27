@@ -3,3 +3,7 @@ Copyright 2026 nicko
 
 This product includes software developed as part of tpu-xfer, a data-movement library for TPU
 hosts, licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The protocol definitions of TensorStore's key-value store service, in proto/tensorstore/, are
+copyright The TensorStore Authors, and proto/google/rpc/code.proto is copyright Google LLC. Both
+are licensed under the Apache License, Version 2.0 (proto/LICENSE) and are included unchanged.

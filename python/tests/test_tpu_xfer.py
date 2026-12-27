@@ -173,13 +173,17 @@ def test_a_read_of_a_peer_process_grant_lands_over_tcp_and_tells_the_peer(tmp_pa
         while not os.path.exists(out + ".grant"):
             assert time.monotonic() < deadline and peer.poll() is None, peer.poll()
             time.sleep(0.05)
-        agent = xfer.Agent("me", listen="127.0.0.1:0")
+        agent = xfer.Agent("me", listen="127.0.0.1:0", tcp_window_bytes=1 << 20)
         with open(out + ".meta", "rb") as f:
             remote = agent.load_remote(f.read())
         with open(out + ".grant", "rb") as f:
             grant = xfer.Grant.from_bytes(f.read())
         assert remote.name == "peer" and grant.nbytes == 3 << 20
         agent.connect(remote)
+        # Warm-up carries bytes over each stream, and they are in no count of the stats below.
+        warmed = agent.warm_up(remote, bytes_per_stream=1 << 20, seconds=0.0)
+        assert warmed["streams"] == xfer.network()["tcp_streams"]
+        assert warmed["bytes"] == warmed["streams"] * (1 << 20)
         got = np.zeros(3 << 20, np.uint8)
         into = agent.register_host(got).descs(chunk_bytes=1 << 20)
         req = agent.request(xfer.Remote(remote, grant), into, notify=b"landed")
@@ -231,6 +235,12 @@ def test_metadata_and_a_grant_of_another_wire_version_or_none_are_refused_naming
             b.load_remote(json.dumps(meta).encode())
         with pytest.raises(xfer.WireMismatch, match=refusal):
             xfer.Grant.from_bytes(json.dumps(body).encode())
+
+
+def test_an_agent_refuses_a_tcp_window_below_one_kib():
+    with pytest.raises(xfer.Invalid, match="tcp_window_bytes"):
+        xfer.Agent("a", tcp_window_bytes=1023)
+    xfer.Agent("a", tcp_window_bytes=1024)
 
 
 def test_the_network_lists_every_interface_and_the_data_nics_among_them():
