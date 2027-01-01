@@ -1,6 +1,6 @@
 [project]
 name = "tpu-xfer-jax"
-version = "0.0.3"
+version = "0.1.0"
 description = "The HBM client of tpu-xfer: moves bytes between TPU HBM and pinned host memory through JAX, with a device checksum. Pure Python; pins its jax stack exactly"
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
@@ -21,7 +21,7 @@ classifiers = [
   "Topic :: System :: Networking",
 ]
 # The one jax and jaxlib the client runs with (`PINS`, checked at import).
-dependencies = ["jax==0.12.1", "jaxlib==0.12.1", "tpu-xfer==0.0.3", "numpy>=1.26"]
+dependencies = ["jax==0.12.1", "jaxlib==0.12.1", "tpu-xfer==0.1.0", "numpy>=1.26"]
 
 [project.optional-dependencies]
 # A CPU host has no libtpu, and the client checks libtpu's version only where it is installed.

@@ -22,7 +22,8 @@ REPO = Path(__file__).resolve().parents[2]
 NOT_SHIPPED = re.compile(r"^internal/")
 # The libraries, which take their settings from their callers, never from the environment.
 LIBRARIES = re.compile(r"^(python/tpu_xfer|packages/[^/]+/src)/")
-OWN = {"tpu_xfer", "tpu_xfer_jax"}
+# The test helpers of python/tests that its tests and the processes they start import.
+OWN = {"tpu_xfer", "tpu_xfer_jax", "dist_harness", "dist_fakes"}
 JAX = {"jax", "jaxlib"}
 # Modules of jax that are private wherever they appear, beside every `_` name; every module of
 # jaxlib is.

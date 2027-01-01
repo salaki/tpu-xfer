@@ -164,3 +164,25 @@ async fn a_warm_up_carries_traffic_over_the_streams_to_a_peer_of_another_process
     let warmed = dst.warm_up(&here, each, 60.0).await.unwrap();
     assert_eq!(warmed, Warmed::default());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_pending_grant_ends_a_read_of_copies_waiting_for_its_arms_at_once() {
+    let (src, dst) = (listening("src"), listening("dst"));
+    let grant = src
+        .expose_pending(&[(64, None); 4], ExposeOpts::read(T))
+        .unwrap();
+    let peer = peer_of(&dst, &src, true);
+    let into = dst.register_vec(vec![0; 4 * 64]);
+    let to = DescList((0..4).map(|d| into.desc(d * 64, 64)).collect());
+    let copies = Side::Copies(vec![vec![(peer, grant.clone())]]);
+    let posted = dst
+        .request(copies, Side::Local(to), ReqOpts::new(T))
+        .unwrap()
+        .post()
+        .unwrap();
+    // The read watches for the first arm, which never comes.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(src.revoke(&grant));
+    let ended = tokio::time::timeout(Duration::from_secs(5), posted.done()).await;
+    assert!(matches!(ended, Ok(Err(Error::PeerFailed(_)))), "{ended:?}");
+}

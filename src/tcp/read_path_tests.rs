@@ -1,5 +1,5 @@
 //! A client's pulls of arms made in an order of the lender's own, its window on the bytes pulled
-//! and not landed, and the warm-up of its streams.
+//! and not landed, the servers it pulls from at once, and the warm-up of its streams.
 
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::oneshot;
@@ -333,4 +333,93 @@ async fn a_dropped_warm_up_closes_its_streams_and_the_server_sends_no_more() {
     assert_eq!(server.warmed_bytes(), before);
     // The streams it held were closed with it, not given back idle.
     assert_eq!(client.peer(&addr).routes()[0].idle.lock().unwrap().len(), 0);
+}
+
+/// Pulls at once, by a client that pulls from at most `most` servers at once, 3 arms of 16 MiB
+/// from each of `servers` servers: each lands whole. The most servers pulled from at once.
+async fn pulled_from_at_once(servers: usize, most: usize) -> usize {
+    let client = ChunkClient::new(4);
+    client.set_sources(most);
+    let n = 16 * MIN_STRIPE_BYTES;
+    let mut started = Vec::new();
+    let mut arms = Vec::new();
+    for s in 0..servers {
+        let server = ChunkServer::start("127.0.0.1:0").await.unwrap();
+        for k in 0..3 {
+            let uuid = (3 * s + k) as u64;
+            let token = arm(&server, uuid, lent(bytes(n, uuid)), after(30.0));
+            arms.push((server.addr.to_string(), uuid, token));
+        }
+        started.push(server);
+    }
+    let pulls: Vec<_> = (arms.into_iter())
+        .map(|(addr, uuid, token)| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let pulled = client.pull_into(&addr, uuid, token, vec![0u8; n], after(30.0));
+                let (got, r) = pulled.await;
+                r.unwrap();
+                assert!(got == bytes(n, uuid), "pull {uuid}");
+            })
+        })
+        .collect();
+    for p in pulls {
+        p.await.unwrap();
+    }
+    client.sources_peak()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_pulls_from_at_most_its_bound_of_servers_at_once_and_every_pull_lands() {
+    assert_eq!(pulled_from_at_once(6, 2).await, 2);
+    assert!(pulled_from_at_once(3, 4).await <= 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_that_fails_or_stops_gives_its_server_back_and_the_next_server_is_pulled_from() {
+    let client = ChunkClient::new(4);
+    client.set_sources(1);
+    let n = 3 * MIN_STRIPE_BYTES;
+    let servers = [
+        ChunkServer::start("127.0.0.1:0").await.unwrap(),
+        ChunkServer::start("127.0.0.1:0").await.unwrap(),
+        ChunkServer::start("127.0.0.1:0").await.unwrap(),
+    ];
+    let addrs: Vec<String> = servers.iter().map(|s| s.addr.to_string()).collect();
+    let tokens: Vec<Token> = (0..3u64)
+        .map(|k| arm(&servers[k as usize], k, lent(bytes(n, k)), after(30.0)))
+        .collect();
+    // A pull of bytes past its arm fails once its server is held, as with no bound.
+    let never = std::future::pending();
+    let past = MIN_STRIPE_BYTES as u64;
+    let failed = client.pull_into_or(
+        &addrs[0],
+        0,
+        tokens[0],
+        past,
+        vec![0u8; n],
+        after(30.0),
+        never,
+    );
+    let (_, failed) = failed.await;
+    assert!(
+        matches!(failed, Err(PullError::OutOfRange { .. })),
+        "{failed:?}"
+    );
+    // A pull stopped while it holds its server.
+    let stop = tokio::time::sleep(Duration::from_millis(1));
+    let (_, stopped) = client
+        .pull_into_or(&addrs[1], 1, tokens[1], 0, vec![0u8; n], after(30.0), stop)
+        .await;
+    assert!(
+        matches!(stopped, Ok(_) | Err(PullError::Stopped)),
+        "{stopped:?}"
+    );
+    let pulled = client.pull_into(&addrs[2], 2, tokens[2], vec![0u8; n], after(30.0));
+    let (got, r) = tokio::time::timeout(Duration::from_secs(10), pulled)
+        .await
+        .expect("the third server is pulled from");
+    r.unwrap();
+    assert!(got == bytes(n, 2));
+    assert_eq!(client.sources_peak(), 1);
 }

@@ -20,6 +20,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use pyo3::IntoPyObjectExt;
 
+mod relay;
+
 use crate::backend::{
     Backend, Batch, BatchId, Completion, MemKind, Pair, RegionInfo, Source, Span,
 };
@@ -89,7 +91,7 @@ mod exc {
     );
 }
 
-fn py_err(e: crate::Error) -> PyErr {
+pub(crate) fn py_err(e: crate::Error) -> PyErr {
     let msg = e.to_string();
     match e {
         crate::Error::Invalid(_) => exc::Invalid::new_err(msg),
@@ -346,14 +348,16 @@ impl PyAgent {
         Agent::new(name, cfg).map(Self).map_err(py_err)
     }
 
-    /// `{"seconds", "tcp_streams", "nics", "memcpy_parts", "crc_s"}`: the agent's age, its tcp
-    /// streams to each peer, per local interface (each data NIC, then each other local address
-    /// that carried bytes, such as loopback's) `{"nic", "received", "sent", "received_rate",
-    /// "sent_rate"}`, the bytes over tcp since the agent was made and their GB/s over its age,
+    /// `{"seconds", "tcp_streams", "tcp_sources", "nics", "memcpy_parts", "crc_s", "tcp_retries"}`:
+    /// the agent's age, its tcp streams to each peer, the most peers its tcp reads pull from at
+    /// once (`Stats::tcp_sources`), per local interface (each data NIC, then each other local
+    /// address that carried bytes, such as loopback's) `{"nic", "received", "sent",
+    /// "received_rate", "sent_rate"}`, the bytes over tcp since the agent was made and their GB/s over its age,
     /// per node of the workers that copied them, in node order, `{"node", "parts", "bytes",
     /// "seconds"}` of the `memcpy` backend's parts copied by workers, the seconds summed over the
     /// node's workers, and the seconds spent taking the CRC-32Cs of bytes landed over tcp or by a
-    /// read of copies (`Stats::crc_s`).
+    /// read of copies (`Stats::crc_s`), and the stripes read over tcp that were asked for again
+    /// after their stream failed (`Stats::tcp_retries`).
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let st = self.0.stats();
         let nics = PyList::empty(py);
@@ -369,6 +373,7 @@ impl PyAgent {
         let d = PyDict::new(py);
         d.set_item("seconds", st.seconds)?;
         d.set_item("tcp_streams", st.tcp_streams)?;
+        d.set_item("tcp_sources", st.tcp_sources)?;
         d.set_item("nics", nics)?;
         let parts = PyList::empty(py);
         for (node, t) in &st.memcpy_parts {
@@ -381,7 +386,20 @@ impl PyAgent {
         }
         d.set_item("memcpy_parts", parts)?;
         d.set_item("crc_s", st.crc_s)?;
+        d.set_item("tcp_retries", st.tcp_retries)?;
         Ok(d)
+    }
+
+    /// Has the agent's tcp reads pull from at most `most` peers at once, or with `None`, from as
+    /// many as its streams take (`stats()["tcp_sources"]`): a count forced for a measurement of
+    /// the bound, not a setting of the agent's.
+    #[pyo3(signature = (most))]
+    fn _force_tcp_sources(&self, most: Option<usize>) -> PyResult<()> {
+        if most == Some(0) {
+            return Err(PyValueError::new_err("a read pulls from one peer at least"));
+        }
+        self.0.force_tcp_sources(most);
+        Ok(())
     }
 
     #[getter]
@@ -1354,6 +1372,9 @@ fn report_dict<'py>(py: Python<'py>, r: &crate::Report) -> PyResult<Bound<'py, P
     }
     d.set_item("armed_sums", armed)?;
     d.set_item("source_bytes", r.source_bytes)?;
+    d.set_item("retries", r.retries)?;
+    d.set_item("retried_stripes", r.retried_stripes)?;
+    d.set_item("retried_bytes", r.retried_bytes)?;
     let sums = PyList::empty(py);
     for s in &r.sums {
         let sum = PyDict::new(py);
@@ -1433,7 +1454,8 @@ impl PyPosted {
     }
 
     /// The request's report (`{"bytes", "seconds", "nics", "sources", "corrupt", "hops",
-    /// "ring_wait_s", "armed_sums", "source_bytes", "sums"}`, its nics those of `Agent.stats`, each
+    /// "ring_wait_s", "armed_sums", "source_bytes", "retries", "retried_stripes", "retried_bytes",
+    /// "sums"}`, its nics those of `Agent.stats`, each
     /// `{"nic", "bytes", "rate"}` of the bytes it received over tcp; of a read of copies, what it read from each
     /// source and each corrupt descriptor, as `copies` gives them, else empty; each backend its
     /// batches ran on in this process, `{"backend", "batches", "bytes", "seconds"}`, the seconds
@@ -1442,7 +1464,9 @@ impl PyPosted {
     /// `copies` gives one, or None; the bytes read from the source, the destination's but for a
     /// request with a transform; and of a request with `verify="deferred"`, per destination
     /// descriptor `{"desc", "got", "expected"}`, the sum it landed with and the one it was
-    /// expected to have or None) once every byte has landed and checked, waiting at most
+    /// expected to have or None; of a read over tcp, the times a stripe was asked for again after
+    /// its stream failed, how many stripes were, and the bytes of the failed attempts) once every
+    /// byte has landed and checked, waiting at most
     /// `timeout_s` if given (TimeoutError past it); raises the request's error.
     #[pyo3(signature = (timeout_s = None))]
     fn wait<'py>(&self, py: Python<'py>, timeout_s: Option<f64>) -> PyResult<Bound<'py, PyDict>> {
@@ -1599,25 +1623,25 @@ impl PyCopiesWatch {
     }
 }
 
+type PyNotif<'py> = (String, Bound<'py, PyBytes>, Vec<usize>);
+
 #[pyclass(module = "tpu_xfer._native", name = "Notifications", frozen)]
 struct PyNotifications(Notifications);
 
 #[pymethods]
 impl PyNotifications {
-    /// The next notification, `(peer, bytes)`, if one has arrived.
-    fn try_recv<'py>(&self, py: Python<'py>) -> Option<(String, Bound<'py, PyBytes>)> {
+    /// The next notification, `(peer, bytes, verified)`, if one has arrived: of a write into a
+    /// write grant, `verified` lists the indices of the grant's descriptors whose landed bytes
+    /// matched their sums, else it is empty.
+    fn try_recv<'py>(&self, py: Python<'py>) -> Option<PyNotif<'py>> {
         let n = self.0.try_recv()?;
-        Some((n.peer, PyBytes::new(py, &n.bytes)))
+        Some((n.peer, PyBytes::new(py, &n.bytes), n.verified))
     }
 
-    /// The next notification, `(peer, bytes)`, waiting for at most `timeout_s` if given; None if
-    /// none arrives by then.
+    /// [`Self::try_recv`], waiting for at most `timeout_s` if given; None if none arrives by
+    /// then.
     #[pyo3(signature = (timeout_s = None))]
-    fn recv<'py>(
-        &self,
-        py: Python<'py>,
-        timeout_s: Option<f64>,
-    ) -> Option<(String, Bound<'py, PyBytes>)> {
+    fn recv<'py>(&self, py: Python<'py>, timeout_s: Option<f64>) -> Option<PyNotif<'py>> {
         let notifs = self.0.clone();
         let n = py.detach(|| {
             runtime().block_on(async {
@@ -1627,7 +1651,7 @@ impl PyNotifications {
                 }
             })
         })?;
-        Some((n.peer, PyBytes::new(py, &n.bytes)))
+        Some((n.peer, PyBytes::new(py, &n.bytes), n.verified))
     }
 }
 
@@ -2264,7 +2288,8 @@ fn network<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("interfaces", interfaces)?;
     let names: Vec<&str> = nics.iter().map(|n| n.name.as_str()).collect();
     d.set_item("nics", names)?;
-    d.set_item("tcp_streams", crate::tcp::streams_for(&nics))?;
+    let streams = crate::tcp::default_streams(&nics, t.devices().len());
+    d.set_item("tcp_streams", streams)?;
     d.set_item("runtime_workers", default_workers(&nics))?;
     Ok(d)
 }
@@ -2988,6 +3013,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySegmentKey>()?;
     m.add_class::<PySegmentPrefix>()?;
     m.add_class::<PySegmentStore>()?;
+    crate::dist::python::register(m)?;
+    relay::register(m)?;
     // The bytes of a chunk of a request that moves through a ring, unless its options say.
     m.add("CHUNK_BYTES", crate::agent::CHUNK_BYTES)?;
     m.add("Error", py.get_type::<exc::Error>())?;

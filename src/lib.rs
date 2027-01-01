@@ -4,7 +4,8 @@
 //! key-value servers, with GCS's throttled requests retried (`object`, features `gcs` and `grpc`);
 //! the route cost model ([`route`]); the per-host chunk scheduler ([`sched`]); integrity sums
 //! ([`sums`]); pools of host memory cut into
-//! pieces for DMA ([`pool`]); and stores of KV segments ([`segments`]). With feature `python`, the
+//! pieces for DMA ([`pool`]); stores of KV segments ([`segments`]); and the distributed primitives,
+//! broadcast, scatter and many-to-many ([`dist`]). With feature `python`, the
 //! extension of the `tpu_xfer` Python package.
 
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 mod agent;
 pub mod backend;
 mod disk;
+pub mod dist;
 mod memcpy;
 #[cfg(feature = "gcs")]
 pub mod object;

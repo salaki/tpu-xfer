@@ -347,6 +347,37 @@ def test_the_agents_pools_and_rings_are_pinned_host_arrays_that_the_backend_allo
     assert hbm.imported and all(hbm.owns(*s) for s in hbm.imported), hbm.imported
 
 
+def test_the_backend_allocates_a_devices_pools_and_rings_with_no_host_bytes_copied():
+    """A device's pool and its ring are pinned_host arrays that a program of no input makes: jax
+    refuses, under the guard, any host bytes put to a device, as `jax.device_put` of a host array
+    of the pool's size would put them. They move as any pinned memory the backend allocated."""
+    agent, hbm = xfer.Agent("a"), _Allocating()
+    agent.add_backend(hbm)
+    n, d = 64 << 10, jax.devices()[1]
+    (region,) = agent.register_device(jax.device_put(np.zeros(n, np.uint32), d))
+    want = _words(n, 33)
+    src = agent.register_host(want.view(np.uint8))
+    with jax.transfer_guard_host_to_device("disallow_explicit"):
+        pool = agent.alloc_pinned(4 * n, piece_bytes=2 * n, device=d)
+        up = agent.request(src.descs(chunk_bytes=n), region.descs(chunk_bytes=n), chunk_bytes=n)
+    # The pool, then the ring the request through pageable memory takes, both the device's.
+    assert len(hbm.allocated) == 2 and hbm.allocated[0] == (pool.address, pool.nbytes, d)
+    assert hbm.allocated[1][2] == d, hbm.allocated
+    assert _hops(up.post().wait()) == ["memcpy", "hbm"]
+    np.testing.assert_array_equal(np.asarray(region.owner.array), want)
+    report = agent.request(region.descs(chunk_bytes=n), pool.descs(chunk_bytes=n)).post().wait()
+    assert _hops(report) == ["hbm"]
+    np.testing.assert_array_equal(xfer.host_array(pool, np.uint32), want)
+
+
+def test_an_empty_pinned_array_is_a_devices_pinned_host_words_made_with_no_host_bytes_copied():
+    d = jax.devices()[2]
+    with jax.transfer_guard_host_to_device("disallow_explicit"):
+        x = xjax.empty_pinned(3 << 10, d)
+    assert (x.shape, x.dtype, x.devices()) == ((3 << 10,), np.uint32, {d})
+    assert x.sharding.memory_kind == "pinned_host"
+
+
 def test_pinned_memory_the_backend_did_not_allocate_moves_to_and_from_devices_through_its_ring():
     """A pool made before the backend was added, a pool made for no device after it, and pinned
     memory registered by its address, are memory the backend did not allocate: their moves to and

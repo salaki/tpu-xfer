@@ -54,7 +54,7 @@ impl KvSegmentStore for LocalSegments {
     async fn put(&self, key: &SegmentKey, data: &[Bytes]) -> Result<()> {
         key.check()?;
         let bytes: Bytes = data.concat().into();
-        let crc32c = crc32c::crc32c(&bytes);
+        let crc32c = crate::sums::crc32c(&bytes);
         let mut segments = self.segments.lock().unwrap();
         match segments.get(key) {
             Some(s) if s.bytes == bytes => Ok(()),
@@ -68,7 +68,7 @@ impl KvSegmentStore for LocalSegments {
 
     async fn get(&self, key: &SegmentKey) -> Result<Bytes> {
         let stored = self.stored(key)?;
-        let got = crc32c::crc32c(&stored.bytes);
+        let got = crate::sums::crc32c(&stored.bytes);
         if got != stored.crc32c {
             return Err(KvStoreError::Integrity {
                 key: key.to_string(),

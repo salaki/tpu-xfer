@@ -1,7 +1,95 @@
 # Changelog
 
 All notable changes to tpu-xfer, newest first. The Python packages `tpu-xfer` and `tpu-xfer-jax` and
-the Rust crate `tpu-xfer` share one version. The API may change before 0.1.
+the Rust crate `tpu-xfer` share one version. Before 1.0, a minor version (0.1 to 0.2) may change
+the API.
+
+## 0.1.0 (1 January 2027)
+
+New:
+- **Broadcast, scatter and many-to-many (`tpu_xfer.dist`, and `tpu_xfer::dist` in Rust).** Moving one
+  payload to many hosts no longer needs a tree, a repair loop and a check of every hop written
+  again by each framework. A payload is cut in chunks and moves down a chain, a fan-out tree or a
+  star: each node arms a chunk for its children once the chunk has landed and its CRC-32C has
+  matched the one its parent armed it with, so a flipped byte is caught at the next hop. A node
+  whose source fails or stalls, or sends a corrupt chunk, reads the chunks it lacks from other
+  holders and keeps those it has. A late joiner, a replacement holder and a replacement root enter
+  through one call, `Broadcast.add_peer`; a coordinator that died is replaced by `Broadcast.resume`
+  from a snapshot and a survey of the nodes. The plan is a state machine with no thread, port or
+  channel: orders and events are JSON that the caller carries. `scatter` offers one source's
+  descriptors to many peers, all or none, and `exchange` runs a many-to-many with a bound on the
+  reads in flight, reporting a failed pair and completing the rest. `examples/broadcast_tree.py`
+  runs a broadcast with one process per node.
+- **`Posted::add_source`.** A source added to a read of copies that is running joins it and takes
+  the descriptors not landed or in flight, so that no descriptor is read twice.
+- **`Agent::relays`.** Lists the relays an agent runs, by broadcast id.
+- **A relay's report says when each phase ran.** `RelayReport::phases` gives the first and last time
+  chunks landed, held chunks were summed and chunks were armed for children, and the CRC-32C seconds
+  taken, so that a slow hop shows whether its checksums are what it waits for. `tpu_xfer.dist` logs
+  them at debug level, one line a relay. A relay's `Closed` event carries its phases as they are at
+  its close, so that the chunks it armed for children that came after it completed are in them.
+- **`Tree.grouped(peers, k)` (`Tree::grouped` in Rust).** A tree that enters each group of a
+  `place` level, such as an engine of `["zone", "engine", "host"]`, by one edge and fans out
+  inside the group, so that a broadcast over E engines crosses between engines E-1 times.
+  `host_first`, which prefers the longest shared prefix for each child, can enter an engine by
+  several edges.
+- **`tpu_xfer_jax.empty_pinned(words, device)`.** An uninitialized `pinned_host` array of a
+  device's, made by a program of no input, with no host bytes copied into it.
+- **An `Exchange` logs each pull.** `tpu_xfer.dist` writes, at debug level, where each pull of an
+  exchange begins and how it ends: its seconds, bytes and error, so that a pull cut by a node that
+  ended can be told from one that waits.
+
+Changed:
+- **A Python notification carries the descriptors a write checked.** `Notifications.recv` and
+  `try_recv` give `(peer, bytes, verified)` where they gave `(peer, bytes)`: unpack
+  `peer, data, verified = notifications.recv()`, or `peer, data, *_ = notifications.recv()`.
+  `verified` is as `Notif::verified` is in Rust (below).
+- **A write into a peer's grant is checked against the grant's own sums.** The agent that gave a
+  write grant with sums on its descriptors fails a write whose landed bytes differ from them, with
+  `Integrity` and no notification, and a notification of a write lists the descriptors that were
+  checked (`Notif::verified`). A write whose pull fails gives the grant's use back.
+- **A stripe whose stream fails is asked for again.** A read over tcp asks for a stripe again on a
+  new stream, up to four attempts, once a probe has found its arm live at the server, where it
+  failed the whole read before. The server counts a stripe's bytes sent once its send has
+  returned. A stream the server closed while idle is replaced without an attempt counted. The
+  report counts the retries (`retries`, `retried_stripes`, `retried_bytes`), and the stats do
+  (`tcp_retries`).
+- **Idle streams are closed, and a host with no TPU function takes 2 to 4 streams to each peer.**
+  Clients and servers close streams idle for longer than the gaps at which idle streams were used
+  again, and a client forgets the peers it holds no stream to. A host with no TPU function took 32
+  streams to each peer.
+- **A read over tcp pulls from 4 peers at once.** A read striped across more peers (`Remotes`), or
+  reads from more peers at once, pull from each further peer as an earlier peer's pulls end, where
+  they pulled from every peer at once: on 7x, one host's gather of 16 GiB ran at 42 GB/s from 1 to 3
+  peers and at 11 from 15 or 31. With the bound, the gather from 31 peers ran at 42.9 GB/s, against
+  9.9 from all 31 at once in the same job, and from 7 peers at 42.6 in another (the medians of the
+  timed rounds into one host; some rounds ran at a third of that or less, with any bound, for a
+  reason not yet known). An agent of fewer than 8 streams a peer pulls from as many peers as carry
+  32 streams together. `stats()["tcp_sources"]` gives the count.
+- **The `crc32c` dependency takes any 0.6 release from 0.6.8**, so that a program that needs a later 0.6 can use
+  one `crc32c` with this crate.
+
+Faster:
+- **CRC-32Cs are taken at four times the rate on x86_64.** The library sums three runs of a buffer
+  at once with the CRC instruction, where the `crc32c` crate's kernel made a call a word: on a Xeon
+  8481C one thread sums bytes in cache at 22 GB/s, from 5.3, and from memory at 10.6, from 4.9
+  (`examples/crc_rate.rs`). Every CRC-32C the library takes (tcp stripes, reads of copies, disk and
+  object reads) uses it; the sums are the same.
+- **A relay sums the chunks it holds on several threads.** A root's held chunks, and a node's chunks
+  held from the start, are summed by the agent's workers of their memory's node, several at once,
+  and each chunk is armed for children as its own sum ends; they were summed one after another, so
+  a 3-hop chain of v5p hosts ran at one thread's CRC-32C rate, about 5 GB/s.
+- **The HBM backend allocates pinned memory with no host copy.** `HbmBackend.alloc_pinned` makes each
+  pool and ring with `empty_pinned`, where it put a host array of the pool's size into the device's
+  `pinned_host` memory. On a v5p host, 225 GB of pools took 16.4 s (13.8 GB/s), from 126.6 s
+  (1.8 GB/s), and its moves into HBM ran at the same rate. The pools' bytes are unspecified.
+
+Fixed:
+- A read that waits at a data server for an arm of a pending grant ends at once when the grant is
+  revoked; it waited until some other arm was made, or its deadline.
+- A read over tcp whose link breaks fails with the stream's error. When a stripe's retry reached the
+  server before the server had seen its earlier send fail, the server answered the retry out of
+  range and the read failed as a bad request.
 
 ## 0.0.3 (27 December 2026)
 

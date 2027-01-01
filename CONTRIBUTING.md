@@ -65,8 +65,8 @@ change to an HBM path should also be checked on a TPU host; say which in the pul
 - **`WIRE_VERSION` bumped** for any change to what is sent between agents.
 - **Locks and generated files kept current.** Commit `Cargo.lock` and `uv.lock` with the change
   that moves them, and run `scripts/third_party_licenses.sh` when `Cargo.lock` changes.
-- **Additions over changes.** The API may change before 0.1, but additions are preferred to changes
-  of what exists.
+- **Additions over changes.** The API may change in a minor version before 1.0, but additions are
+  preferred to changes of what exists.
 - **Nothing private.** No secrets, tokens or credentials; no private hostnames, buckets, projects
   or package indexes; no paths on your own machine. Examples use `gs://bucket/...`. If you commit a
   secret by mistake, revoke it first: deleting it from the branch does not remove it from history.

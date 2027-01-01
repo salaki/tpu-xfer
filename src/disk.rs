@@ -93,7 +93,7 @@ fn run_op(io: &Io, at: u64, len: usize) -> std::io::Result<u32> {
     } else {
         f.read_exact_at(mem, offset)?;
     }
-    Ok(crc32c::crc32c(mem))
+    Ok(crate::sums::crc32c(mem))
 }
 
 impl Backend for DiskBackend {
@@ -135,7 +135,7 @@ impl Backend for DiskBackend {
         let total: usize = ops.iter().map(Vec::len).sum();
         if total == 0 {
             for (i, io) in ios.iter().enumerate() {
-                done.summed(i, crc32c::crc32c(&[]));
+                done.summed(i, crate::sums::crc32c(&[]));
                 done.landed(io.file.len());
             }
             done.done(Ok(()));

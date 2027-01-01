@@ -39,17 +39,21 @@ use crate::memcpy::{MemcpyBackend, PartTimes};
 use crate::pool::{self, Pool};
 use crate::sums::CrcTime;
 use crate::tcp::{
-    close_after_peer, streams_for, ByAddr, ChunkClient, ChunkServer, Lent, PullError, TcpBackend,
-    Token, Warmed, REQUEST_BYTES_BY_ADDR,
+    close_after_peer, default_streams, ByAddr, ChunkClient, ChunkServer, Lent, PullError,
+    TcpBackend, Token, Warmed, REQUEST_BYTES_BY_ADDR,
 };
 use crate::topology::{Nic, Topology};
 use crate::transform::Transform;
 use crate::workers::{Job, Workers};
 use crate::{check_wire, Error, WIRE_VERSION};
 
+#[cfg(test)]
+mod add_source_tests;
 mod copies;
 #[cfg(test)]
 mod deferred_tests;
+#[cfg(test)]
+mod relay_tests;
 mod strided;
 #[cfg(test)]
 mod tcp_reads;
@@ -57,6 +61,7 @@ mod tcp_reads;
 mod test_util;
 mod xform;
 
+pub(crate) use copies::STALL;
 pub use copies::{
     copies_armed, copies_in_flight, CopiesState, CopiesWatch, Corrupt, SourceReport,
     COPIES_IN_FLIGHT, COPIES_IN_FLIGHT_BYTES,
@@ -634,6 +639,14 @@ pub struct Report {
     /// Of a request with [`Verify::Deferred`]: the sum each destination descriptor of bytes
     /// landed with, in the destination's order; empty for other requests.
     pub sums: Vec<LandedSum>,
+    /// Of a read of peers' grants over tcp: the times a stripe was asked for again after its
+    /// stream failed, how many stripes were, and the bytes of the failed attempts, which the
+    /// stripes' last attempts overwrote. A stream that the server had closed while it was idle is
+    /// replaced without counting. A write's are its peer's read's, in the peer's agent, and a
+    /// read of copies' are in [`Stats::tcp_retries`] only.
+    pub retries: u64,
+    pub retried_stripes: u64,
+    pub retried_bytes: u64,
 }
 
 impl Report {
@@ -723,6 +736,9 @@ pub struct Stats {
     pub seconds: f64,
     /// The streams to each peer the tcp backend pulls over.
     pub tcp_streams: usize,
+    /// The most peers the tcp backend pulls from at once ([`crate::tcp::sources_for`] its
+    /// streams): a read from more pulls from each further peer as an earlier one's pulls end.
+    pub tcp_sources: usize,
     /// The bytes received and sent over tcp, by local interface: each data NIC of the agent's,
     /// in order, then each local address that no data NIC holds (such as loopback's), by
     /// itself.
@@ -734,6 +750,9 @@ pub struct Stats {
     /// by a read of copies, summed over the threads that took them: 0 when
     /// [`AgentConfig::chunk_crc`] is false. Disk and object reads' CRC-32Cs are not counted.
     pub crc_s: f64,
+    /// The stripes read over tcp that were asked for again after their stream failed, counting
+    /// each time ([`Report::retries`]).
+    pub tcp_retries: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -758,6 +777,12 @@ pub enum Status {
 pub struct Notif {
     pub peer: String,
     pub bytes: Vec<u8>,
+    /// Of a write into one of this agent's write grants: the indices of the grant's descriptors
+    /// whose landed bytes matched the descriptor's sum. A write whose bytes land with another sum
+    /// fails and notifies nothing, so a descriptor of no sum, or of a CRC-32C that the agent does
+    /// not take as bytes land over tcp ([`AgentConfig::chunk_crc`]), is not in it. Empty of any
+    /// other notification.
+    pub verified: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -799,8 +824,8 @@ pub struct AgentConfig {
     /// are its bytes of the batch over its workers, of at least this many. A positive multiple of
     /// 4 KiB; default [`crate::memcpy::PART_BYTES`].
     pub memcpy_part_bytes: u64,
-    /// The streams to each peer the tcp backend pulls over. `None`: [`streams_for`] the data
-    /// NICs.
+    /// The streams to each peer the tcp backend pulls over. `None`: [`default_streams`] of the
+    /// data NICs and the host's TPU functions.
     pub tcp_streams: Option<usize>,
     /// The host's data NICs, in place of those read from sysfs ([`Topology::nics`]): the NICs
     /// the agent's metadata and stats name, and its tcp streams are counted for.
@@ -950,6 +975,8 @@ enum Claimed {
 
 struct WriteRec {
     spans: Vec<Span>,
+    /// The sum each destination descriptor's bytes must land with, as the grant was exposed.
+    sums: Vec<Option<Sum>>,
     uses: u32,
     deadline: Instant,
 }
@@ -986,6 +1013,8 @@ struct Inner {
     /// copies makes in process; the tcp stripes' is the client's.
     chunk_crc: bool,
     crc_time: Arc<CrcTime>,
+    /// The agent's relays ([`crate::dist::relay`]) by broadcast id, while they are open.
+    relays: Mutex<BTreeMap<String, Weak<crate::dist::relay::Shared>>>,
     made: std::time::Instant,
     workers: Arc<Workers>,
     memcpy: Arc<MemcpyBackend>,
@@ -1113,7 +1142,8 @@ impl Agent {
             }
             None => (None, None),
         };
-        let tcp_streams = cfg.tcp_streams.unwrap_or_else(|| streams_for(&nics));
+        let accelerators = topology.devices().len();
+        let tcp_streams = (cfg.tcp_streams).unwrap_or_else(|| default_streams(&nics, accelerators));
         // An agent's streams leave from the address it listens on, if it names one, so that its
         // traffic both ways is over that address's NIC; but to a peer that lists data addresses
         // on two or more NICs, from an agent of two or more, the stripes are spread over the
@@ -1170,6 +1200,7 @@ impl Agent {
                 tcp_streams,
                 chunk_crc: cfg.chunk_crc,
                 crc_time: Arc::default(),
+                relays: Mutex::default(),
                 made: std::time::Instant::now(),
                 workers,
                 memcpy,
@@ -1193,6 +1224,20 @@ impl Agent {
         &self.0.topology
     }
 
+    /// Has the tcp backend pull from at most `most` peers at once, or with `None`, from
+    /// [`crate::tcp::sources_for`] its streams.
+    #[cfg(feature = "python")]
+    pub(crate) fn force_tcp_sources(&self, most: Option<usize>) {
+        let most = most.unwrap_or_else(|| crate::tcp::sources_for(self.0.tcp_streams));
+        self.0.client.set_sources(most);
+    }
+
+    /// The grants this agent holds that have not ended.
+    #[cfg(test)]
+    pub(crate) fn grant_count(&self) -> usize {
+        self.0.grants.lock().unwrap().len()
+    }
+
     pub fn stats(&self) -> Stats {
         let seconds = self.0.made.elapsed().as_secs_f64();
         let sent = self.0.data.as_ref().map(|d| d.sent_by_addr());
@@ -1212,9 +1257,11 @@ impl Agent {
         Stats {
             seconds,
             tcp_streams: self.0.tcp_streams,
+            tcp_sources: self.0.client.sources(),
             nics,
             memcpy_parts: self.0.memcpy.part_times(),
-            crc_s: self.0.client.crc_seconds() + self.0.crc_time.seconds(),
+            crc_s: self.crc_seconds(),
+            tcp_retries: self.0.client.retries(),
         }
     }
 
@@ -1766,6 +1813,73 @@ impl Agent {
     pub fn notifications(&self) -> Notifications {
         Notifications(self.0.notifs.clone())
     }
+
+    /// Runs `task` on the agent's runtime.
+    pub(crate) fn spawn(
+        &self,
+        task: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> JoinHandle<()> {
+        self.0.rt.spawn(task)
+    }
+
+    /// The seconds spent taking CRC-32Cs so far, summed over threads ([`Stats::crc_s`]).
+    pub(crate) fn crc_seconds(&self) -> f64 {
+        self.0.client.crc_seconds() + self.0.crc_time.seconds()
+    }
+
+    /// Whether the agent takes the CRC-32C of bytes as they land ([`AgentConfig::chunk_crc`]).
+    pub(crate) fn takes_crcs(&self) -> bool {
+        self.0.chunk_crc
+    }
+
+    pub(crate) fn relay_registry(
+        &self,
+    ) -> &Mutex<BTreeMap<String, Weak<crate::dist::relay::Shared>>> {
+        &self.0.relays
+    }
+
+    /// The lengths of `dest`, a list of descriptors of host memory the agent may write.
+    pub(crate) fn host_lens(&self, dest: &DescList) -> Result<Vec<u64>> {
+        let spans = self.0.resolve_writable(dest)?;
+        if !kind_of(&spans).is_host() {
+            return Err(Error::Invalid(format!(
+                "{} is not host memory",
+                kind_of(&spans).name()
+            )));
+        }
+        Ok(lens(&spans))
+    }
+
+    /// The CRC-32C of the bytes of `d`, a descriptor of host memory that nothing writes meanwhile.
+    pub(crate) fn crc_of(&self, d: &Desc) -> Result<u32> {
+        let span = self.0.resolve(&DescList(vec![*d]))?.remove(0);
+        Ok(copies::crc_of(&span, &self.0.crc_time))
+    }
+
+    /// The CRC-32Cs of `descs`, plain descriptors of host memory that nothing writes meanwhile,
+    /// taken by the workers of each one's node, several at once: each is sent as `(index in
+    /// descs, crc)` once taken, so in the order the sums end. No sum is taken once the receiver
+    /// is dropped.
+    pub(crate) fn crcs_of(
+        &self,
+        descs: &[Desc],
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<(usize, u32)>> {
+        let spans = self.0.resolve(&DescList(descs.to_vec()))?;
+        assert_eq!(spans.len(), descs.len(), "plain descriptors");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for (k, span) in spans.into_iter().enumerate() {
+            let (tx, time) = (tx.clone(), self.0.crc_time.clone());
+            let node = span.mem.node();
+            let job: Job = Box::new(move || {
+                if !tx.is_closed() {
+                    // The receiver may be dropped between the check and the send.
+                    let _ = tx.send((k, copies::crc_of(&span, &time)));
+                }
+            });
+            self.0.workers.spawn(node, job);
+        }
+        Ok(rx)
+    }
 }
 
 impl Inner {
@@ -1926,6 +2040,7 @@ impl Inner {
             }));
             Some(WriteRec {
                 spans,
+                sums,
                 uses,
                 deadline,
             })
@@ -2678,8 +2793,13 @@ impl Inner {
     /// `checks` of bytes landed over tcp, less those of a CRC-32C if the agent takes no CRC at
     /// land ([`AgentConfig::chunk_crc`]).
     fn land_checks(&self, mut checks: Vec<SumCheck>) -> Vec<SumCheck> {
-        checks.retain(|c| self.chunk_crc || !matches!(c.sum, Sum::Crc32c(_)));
+        checks.retain(|c| self.lands_checked(&c.sum));
         checks
+    }
+
+    /// Whether a sum is checked as bytes land over tcp.
+    fn lands_checked(&self, sum: &Sum) -> bool {
+        self.chunk_crc || !matches!(sum, Sum::Crc32c(_))
     }
 
     /// How `moves` run: in one batch of the backend of their pair if one moves it and reaches
@@ -3355,7 +3475,7 @@ impl Inner {
             let crc = h.slot_crc[c.of].then(|| {
                 let taken = slotted.crcs.lock().unwrap().get(&j).copied();
                 // SAFETY: the slot is the group's alone, and its first hop has ended.
-                taken.unwrap_or_else(|| crc32c::crc32c(unsafe { mid.bytes() }))
+                taken.unwrap_or_else(|| crate::sums::crc32c(unsafe { mid.bytes() }))
             });
             crcs.push(crc);
             if let Some(a) = h.arm_of[c.of].map(|i| &h.arms[i]) {
@@ -3427,7 +3547,8 @@ impl Inner {
     }
 
     /// Takes a write from a peer into one of this agent's write grants: reads the peer's grant
-    /// `source` into `target`'s descriptors, by `deadline`.
+    /// `source` into `target`'s descriptors, by `deadline`. A write that fails leaves the grant's
+    /// use to the next one.
     async fn take_write(
         self: Arc<Self>,
         target: Grant,
@@ -3436,7 +3557,27 @@ impl Inner {
         notify: Option<Vec<u8>>,
         deadline: Instant,
     ) -> Result<()> {
-        let spans = self.claim_write(&target)?;
+        let (spans, dst_sums) = self.claim_write(&target)?;
+        let taken = self
+            .read_write(spans, dst_sums, source, from, notify, deadline)
+            .await;
+        if taken.is_err() {
+            self.refund_write(&target);
+        }
+        taken
+    }
+
+    /// Reads the peer's grant `source` into `spans`, whose descriptors' sums are `dst_sums`, and
+    /// tells the agent's notifications of it if `notify`.
+    async fn read_write(
+        &self,
+        spans: Vec<Span>,
+        dst_sums: Vec<Option<Sum>>,
+        source: Grant,
+        from: Peer,
+        notify: Option<Vec<u8>>,
+        deadline: Instant,
+    ) -> Result<()> {
         check_grant(&from, &source, false)?;
         let addr = from.data.clone().ok_or(Error::Revoked)?;
         let srcs = (source.descs.iter())
@@ -3449,8 +3590,8 @@ impl Inner {
             })
             .collect();
         let sums: Vec<Option<Sum>> = source.descs.iter().map(|d| d.sum).collect();
-        let unsummed = vec![None; spans.len()];
-        let (moves, checks) = pair(srcs, &sums, spans, &unsummed)?;
+        let (moves, checks) = pair(srcs, &sums, spans, &dst_sums)?;
+        let verified = verified_descs(&dst_sums, |s| self.lands_checked(s));
         let read = Pair::Read(MemKind::Host, kind_of_moves(&moves));
         let moves = self.moves(read, moves, self.land_checks(checks), Verify::Sums)?;
         let (_keep, mut never) = watch::channel(false);
@@ -3460,13 +3601,15 @@ impl Inner {
             self.push_notif(Notif {
                 peer: from.name,
                 bytes,
+                verified,
             });
         }
         Ok(())
     }
 
-    /// Takes one write of `target`, one of this agent's write grants: its destination spans.
-    fn claim_write(&self, target: &Grant) -> Result<Vec<Span>> {
+    /// Takes one write of `target`, one of this agent's write grants: its destination spans and
+    /// the sums the bytes of each must land with.
+    fn claim_write(&self, target: &Grant) -> Result<(Vec<Span>, Vec<Option<Sum>>)> {
         let mut grants = self.grants.lock().unwrap();
         let rec = grants.get_mut(&target.id);
         let rec = rec.filter(|r| crate::tcp::same(&r.token, &target.token));
@@ -3477,7 +3620,19 @@ impl Inner {
             return Err(Error::Revoked);
         }
         w.uses -= 1;
-        Ok(w.spans.clone())
+        Ok((w.spans.clone(), w.sums.clone()))
+    }
+
+    /// Gives back the use of `target`, one of this agent's write grants, that a write which then
+    /// failed took ([`Self::claim_write`]): the destination's bytes are overwritten by the next
+    /// write, and nobody was told of this one.
+    fn refund_write(&self, target: &Grant) {
+        let mut grants = self.grants.lock().unwrap();
+        let rec = grants.get_mut(&target.id);
+        let rec = rec.filter(|r| crate::tcp::same(&r.token, &target.token));
+        if let Some(w) = rec.and_then(|r| r.write.as_mut()) {
+            w.uses += 1;
+        }
     }
 
     /// Takes one read of `grant`, one of this agent's read grants, for a reader in this process.
@@ -4038,6 +4193,14 @@ fn pending_rec<'a>(
     Ok(rec)
 }
 
+/// The indices of the destination descriptors of `sums` whose sum satisfies `checked`.
+fn verified_descs(sums: &[Option<Sum>], checked: impl Fn(&Sum) -> bool) -> Vec<usize> {
+    (sums.iter().enumerate())
+        .filter(|(_, s)| s.as_ref().is_some_and(&checked))
+        .map(|(d, _)| d)
+        .collect()
+}
+
 fn check_grant(peer: &Peer, g: &Grant, write: bool) -> Result<()> {
     check_wire(g.wire, &g.agent)?;
     if g.agent != peer.name {
@@ -4086,7 +4249,7 @@ fn check_sums<'a>(
                         );
                         // SAFETY: the move has ended, and the destination is the request's
                         // alone.
-                        crc32c::crc32c(unsafe { d.bytes() })
+                        crate::sums::crc32c(unsafe { d.bytes() })
                     });
                     (d.len() as usize, crc)
                 });
@@ -4373,22 +4536,21 @@ impl Req {
         let (state, ended) = watch::channel(None);
         let (cancel, cancelled) = watch::channel(false);
         let progress: Arc<Progress> = Arc::default();
-        let (copies_tx, copies, fails) = match &self.0.plan {
+        let (io, copies) = match &self.0.plan {
             Plan::Copies(c) => {
-                let (tx, rx) = watch::channel(c.state());
-                let (fail, failed) = tokio::sync::mpsc::unbounded_channel();
-                (Some((tx, failed)), Some(rx), Some(fail))
+                let (io, caller) = c.io();
+                (Some(io), Some(caller))
             }
-            _ => (None, None, None),
+            _ => (None, None),
         };
         let req = self.0.clone();
         let (p, reported) = (progress.clone(), progress.clone());
-        let read = copies.clone();
+        let read = copies.as_ref().map(|c| c.state.clone());
         agent.rt.spawn(async move {
             let t0 = Instant::now();
             let by_addr: Arc<ByAddr> = Arc::default();
             let hops: Arc<HopClock> = Arc::default();
-            let run = req.run(p, cancelled, copies_tx);
+            let run = req.run(p, cancelled, io);
             let run = REQUEST_BYTES_BY_ADDR.scope(by_addr.clone(), run);
             let run = REQUEST_HOPS.scope(hops.clone(), run);
             let got = run.await.map(|bytes| {
@@ -4431,6 +4593,9 @@ impl Req {
                     ring_wait_s: *hops.ring_wait_s.lock().unwrap(),
                     armed_sums,
                     sums,
+                    retries: reported.retries.load(Ordering::Relaxed),
+                    retried_stripes: reported.retried_stripes.load(Ordering::Relaxed),
+                    retried_bytes: reported.retried_bytes.load(Ordering::Relaxed),
                 }
             });
             req.agent.posted.fetch_sub(1, Ordering::AcqRel);
@@ -4443,19 +4608,18 @@ impl Req {
             cancel: Arc::new(cancel),
             progress,
             copies,
-            fails,
         })
     }
 }
 
 impl ReqInner {
-    /// Runs the request once, telling `copies` of a read of copies' each change and failing each
-    /// source its caller fails; its bytes.
+    /// Runs the request once, telling `copies` of a read of copies' each change and failing and
+    /// adding the sources its caller does; its bytes.
     async fn run(
         &self,
         progress: Arc<Progress>,
         mut cancel: watch::Receiver<bool>,
-        copies: Option<(watch::Sender<CopiesState>, copies::Fails)>,
+        copies: Option<copies::CopiesIo>,
     ) -> Result<u64> {
         let deadline = Instant::now() + self.opts.timeout;
         match &self.plan {
@@ -4645,7 +4809,7 @@ impl ReqInner {
                     progress.arm_sums.lock().unwrap().clear();
                     at = end;
                 }
-                self.notify(&source);
+                self.notify(&source, Vec::new());
                 Ok(to.iter().map(Span::len).sum())
             }
             Plan::LocalWrite {
@@ -4655,23 +4819,28 @@ impl ReqInner {
                 srcs,
             } => {
                 let dest = local_agent(peer)?;
-                let into = dest.claim_write(target)?;
+                let (into, dst_sums) = dest.claim_write(target)?;
                 let from = srcs.iter().cloned().map(Source::Local).collect();
-                let unsummed = vec![None; into.len()];
-                let (moves, checks) = pair(from, &sums_of(descs), into, &unsummed)?;
-                let mut opts = self.opts.clone();
-                opts.verify = Verify::Sums;
-                let route = self.agent.route(moves, checks, &opts)?;
-                self.agent
-                    .run_route(&route, deadline, progress, &mut cancel)
-                    .await?;
-                self.notify(&dest);
+                let wrote = async {
+                    let (moves, checks) = pair(from, &sums_of(descs), into, &dst_sums)?;
+                    let mut opts = self.opts.clone();
+                    opts.verify = Verify::Sums;
+                    let route = self.agent.route(moves, checks, &opts)?;
+                    (self.agent)
+                        .run_route(&route, deadline, progress, &mut cancel)
+                        .await
+                };
+                if let Err(e) = wrote.await {
+                    dest.refund_write(target);
+                    return Err(e);
+                }
+                self.notify(&dest, verified_descs(&dst_sums, |_| true));
                 Ok(srcs.iter().map(Span::len).sum())
             }
             Plan::Copies(c) => {
-                let (state, fails) = copies.expect("a read of copies is posted with its state");
+                let io = copies.expect("a read of copies is posted with its state");
                 (self.agent)
-                    .run_copies(c, deadline, progress, &mut cancel, state, fails)
+                    .run_copies(c, deadline, progress, &mut cancel, io)
                     .await
             }
             Plan::Transform(x) => {
@@ -4684,12 +4853,14 @@ impl ReqInner {
         }
     }
 
-    /// Hands the request's notification to `peer`, an agent of this process.
-    fn notify(&self, peer: &Inner) {
+    /// Hands the request's notification to `peer`, an agent of this process, with the descriptors
+    /// of its write grant that landed checked, if the request wrote into one.
+    fn notify(&self, peer: &Inner, verified: Vec<usize>) {
         if let Some(bytes) = &self.opts.notify {
             peer.push_notif(Notif {
                 peer: self.agent.name.clone(),
                 bytes: bytes.clone(),
+                verified,
             });
         }
     }
@@ -4704,9 +4875,8 @@ pub struct Posted {
     ended: watch::Receiver<Option<Result<Report>>>,
     cancel: Arc<watch::Sender<bool>>,
     progress: Arc<Progress>,
-    copies: Option<watch::Receiver<CopiesState>>,
-    /// Of a read of copies: where its caller fails its sources ([`Self::fail_source`]).
-    fails: Option<tokio::sync::mpsc::UnboundedSender<(usize, String)>>,
+    /// Of a read of copies: what its caller watches, fails and adds sources through.
+    copies: Option<copies::CopiesCaller>,
 }
 
 impl Posted {
@@ -4743,13 +4913,13 @@ impl Posted {
     /// Of a read of copies ([`Side::Copies`]): how far it has got, or once it has ended, however
     /// it ended, what it did. `None` for other requests.
     pub fn copies(&self) -> Option<CopiesState> {
-        self.copies.as_ref().map(|c| c.borrow().clone())
+        self.copies.as_ref().map(|c| c.state.borrow().clone())
     }
 
     /// Of a read of copies: its state as it changes, such as each descriptor's landing. `None`
     /// for other requests.
     pub fn copies_watch(&self) -> Option<CopiesWatch> {
-        self.copies.clone().map(CopiesWatch)
+        self.copies.as_ref().map(|c| CopiesWatch(c.state.clone()))
     }
 
     /// Of a read of copies: fails its source `source` (by its index in the request's order) for
@@ -4761,19 +4931,19 @@ impl Posted {
     /// request fails as when every source has failed. `Invalid` for another request, or a source
     /// it does not have.
     pub fn fail_source(&self, source: usize, why: &str) -> Result<()> {
-        let (Some(fails), Some(copies)) = (&self.fails, &self.copies) else {
+        let Some(copies) = &self.copies else {
             return Err(Error::Invalid(
                 "a source is failed in a read of copies".into(),
             ));
         };
-        let sources = copies.borrow().sources.len();
+        let sources = copies.adds.sources();
         if source >= sources {
             return Err(Error::Invalid(format!(
                 "source {source} of a read of {sources} copies"
             )));
         }
         // Refused once the request has ended, which fails no source then.
-        let _ = fails.send((source, why.to_string()));
+        let _ = copies.fail.send((source, why.to_string()));
         Ok(())
     }
 }
@@ -4936,7 +5106,11 @@ async fn serve_ctl(listener: TcpListener, agent: Weak<Inner>) {
             };
             let answer = match serde_json::from_slice::<Ctl>(&body) {
                 Ok(Ctl::Notify { from, bytes }) => {
-                    agent.push_notif(Notif { peer: from, bytes });
+                    agent.push_notif(Notif {
+                        peer: from,
+                        bytes,
+                        verified: Vec::new(),
+                    });
                     Ok(())
                 }
                 Ok(Ctl::Write(w)) => {
@@ -5053,6 +5227,7 @@ mod tests {
         let told = Notif {
             peer: "dst".into(),
             bytes: b"landed".to_vec(),
+            verified: Vec::new(),
         };
         assert_eq!(src.notifications().try_recv(), Some(told));
     }
@@ -5086,11 +5261,88 @@ mod tests {
         let told = Notif {
             peer: "from".into(),
             bytes: b"w".to_vec(),
+            verified: Vec::new(),
         };
         assert_eq!(to.notifications().try_recv(), Some(told));
         // The grant allowed one write.
         let again = req.post().unwrap().done().await;
         assert!(matches!(again, Err(Error::Revoked)), "{again:?}");
+    }
+
+    /// `region`, which will hold `bytes`, in descriptors of `piece` bytes, each with `bytes`'
+    /// CRC-32C if `summed(index)`.
+    fn expecting(
+        region: &Region,
+        bytes: &[u8],
+        piece: usize,
+        summed: impl Fn(usize) -> bool,
+    ) -> DescList {
+        let chunks = bytes.chunks(piece).enumerate();
+        let descs = chunks.map(|(i, c)| Desc {
+            sum: summed(i).then(|| Sum::Crc32c(crc32c::crc32c(c))),
+            ..region.desc((i * piece) as u64, c.len() as u64)
+        });
+        DescList(descs.collect())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_is_checked_against_the_sums_of_the_grant_it_writes_into() {
+        for tcp in [false, true] {
+            a_write_is_checked_against_the_sums_of_the_grant_it_writes_into_by(tcp).await;
+        }
+    }
+
+    /// Over tcp, or within the process.
+    async fn a_write_is_checked_against_the_sums_of_the_grant_it_writes_into_by(tcp: bool) {
+        let (from, to) = (listening("from"), listening("to"));
+        let (piece, n) = (1 << 18, 8 << 18);
+        let want = pattern(n, 5);
+        let mut bad = want.clone();
+        bad[piece * 5 + 3] ^= 0xff;
+        let peer = peer_of(&from, &to, tcp);
+        // The writer's sums describe what it holds, so only the grant's can tell `bad` is wrong.
+        let write = |held: &[u8], expect: &dyn Fn(usize) -> bool| {
+            let src = from.register_vec(held.to_vec());
+            let dst = to.register_vec(vec![0; n]);
+            let target = expecting(&dst, &want, piece, expect);
+            let grant = to.expose(&target, ExposeOpts::write(T)).unwrap();
+            let req = from.request(
+                Side::Local(expecting(&src, held, piece, |_| true)),
+                Side::Remote(peer.clone(), grant),
+                notifying(b"w"),
+            );
+            (req.unwrap(), dst)
+        };
+        let all: Vec<usize> = (0..8).collect();
+
+        let (req, dst) = write(&want, &|_| true);
+        req.post().unwrap().done().await.unwrap();
+        assert!(bytes_of(&dst) == want);
+        let told = to.notifications().try_recv().unwrap();
+        assert_eq!(told.verified, all);
+
+        // A chunk of the grant that is checked and lands wrong fails the whole write, which
+        // notifies nothing, though the chunks before and after it landed.
+        let (req, _dst) = write(&bad, &|_| true);
+        let got = req.post().unwrap().done().await;
+        assert!(
+            matches!(got, Err(Error::Integrity { desc: 5, .. })),
+            "{got:?}"
+        );
+        assert_eq!(to.notifications().try_recv(), None);
+
+        // Only the descriptors of the grant that have a sum are checked, and reported.
+        let (req, dst) = write(&bad, &|i| i % 2 == 0);
+        req.post().unwrap().done().await.unwrap();
+        assert!(bytes_of(&dst) == bad);
+        let told = to.notifications().try_recv().unwrap();
+        assert_eq!(told.verified, [0, 2, 4, 6]);
+        let (req, _dst) = write(&bad, &|i| i % 2 == 1);
+        let got = req.post().unwrap().done().await;
+        assert!(
+            matches!(got, Err(Error::Integrity { desc: 5, .. })),
+            "{got:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5790,6 +6042,7 @@ mod tests {
         let told = Notif {
             peer: "dst".into(),
             bytes: b"striped".to_vec(),
+            verified: Vec::new(),
         };
         assert_eq!(a.notifications().try_recv(), Some(told.clone()));
         assert_eq!(b.notifications().try_recv(), Some(told));
@@ -5803,6 +6056,62 @@ mod tests {
         assert!(matches!(r, Err(Error::Invalid(m)) if m.contains("striped read")));
         let r = dst.request(Side::Local(to), Side::Remotes(parts), ReqOpts::new(T));
         assert!(matches!(r, Err(Error::Invalid(m)) if m.contains("striped")));
+    }
+
+    /// A read striped across `n` peers, each a part of 3 MiB and 7 bytes, into an agent that
+    /// pulls from at most 2 peers at once, with the grant of peer `revoked` revoked first, if
+    /// given: its outcome, and the most peers it pulled from at once.
+    async fn a_read_striped_across(n: usize, revoked: Option<usize>) -> (Result<()>, usize) {
+        let dst = listening("dst");
+        dst.0.client.set_sources(2);
+        let part = 3 * MIN_STRIPE_BYTES as u64 + 7;
+        let mut parts = Vec::new();
+        let mut want = Vec::new();
+        let mut peers = Vec::new();
+        for k in 0..n {
+            let p = listening(&format!("p{k}"));
+            let w = pattern(part as usize, 40 + k as u64);
+            let r = p.register_vec(w.clone());
+            let g = p
+                .expose(&cut(&r, 1 << 20, true), ExposeOpts::read(T))
+                .unwrap();
+            if revoked == Some(k) {
+                assert!(p.revoke(&g));
+            }
+            parts.push((peer_of(&dst, &p, true), g));
+            want.extend(w);
+            peers.push((p, r));
+        }
+        let into = dst.register_vec(vec![0; want.len()]);
+        let to = Side::Local(cut(&into, 1 << 20, false));
+        let req = dst
+            .request(Side::Remotes(parts), to, ReqOpts::new(T))
+            .unwrap();
+        let done = req.post().unwrap().done().await.map(drop);
+        if done.is_ok() {
+            assert!(bytes_of(&into) == want);
+        }
+        (done, dst.0.client.sources_peak())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_striped_across_more_peers_than_the_bound_pulls_from_that_many_at_once() {
+        let (done, peak) = a_read_striped_across(6, None).await;
+        done.unwrap();
+        assert!(peak <= 2, "{peak}");
+        // Peers fewer than the bound are pulled from all at once, as with no bound.
+        let (done, peak) = a_read_striped_across(1, None).await;
+        done.unwrap();
+        assert_eq!(peak, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_striped_read_of_a_revoked_grant_fails_as_revoked_past_the_bound() {
+        for revoked in [0, 5] {
+            let (done, peak) = a_read_striped_across(6, Some(revoked)).await;
+            assert!(matches!(done, Err(Error::Revoked)), "{revoked}: {done:?}");
+            assert!(peak <= 2, "{peak}");
+        }
     }
 
     /// The bytes of a descriptor of the reads of copies below, and their descriptors.
@@ -5894,7 +6203,13 @@ mod tests {
         held: Arc<AtomicUsize>,
         /// The requests of no bytes forwarded to the server so far, as a wait for an arm is.
         waits: Arc<AtomicUsize>,
+        /// The stripes yet to be cut: their answers are cut after `CUT_AFTER` bytes of their
+        /// bytes, the server's end of their stream closed first.
+        cuts: Arc<AtomicUsize>,
     }
+
+    /// The bytes of a cut stripe that its reader gets.
+    const CUT_AFTER: u64 = 4096;
 
     impl Link {
         async fn to(agent: &Agent, flow: Flow) -> Link {
@@ -5902,22 +6217,23 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (tx, rx) = watch::channel(flow);
-            let (held, waits): (Arc<AtomicUsize>, Arc<AtomicUsize>) = Default::default();
-            let (h, w) = (held.clone(), waits.clone());
+            let (held, waits, cuts): (Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) =
+                Default::default();
+            let (h, w, c) = (held.clone(), waits.clone(), cuts.clone());
             tokio::spawn(async move {
                 loop {
                     let down = tokio::select! {
                         a = listener.accept() => a.unwrap().0,
                         () = cut_off(rx.clone()) => return,
                     };
-                    let (mut flow, h, w) = (rx.clone(), h.clone(), w.clone());
+                    let (mut flow, h, w, c) = (rx.clone(), h.clone(), w.clone(), c.clone());
                     tokio::spawn(async move {
                         let Ok(up) = TcpStream::connect(server).await else {
                             return;
                         };
                         let cut = cut_off(flow.clone());
                         tokio::select! {
-                            _ = relay(down, up, &mut flow, &h, &w) => {}
+                            _ = relay(down, up, &mut flow, &h, &w, &c) => {}
                             () = cut => {}
                         }
                     });
@@ -5928,7 +6244,13 @@ mod tests {
                 flow: tx,
                 held,
                 waits,
+                cuts,
             }
+        }
+
+        /// Cuts the next `stripes` stripes that the server sends over the link, each once.
+        fn cut_next(&self, stripes: usize) {
+            self.cuts.store(stripes, Ordering::SeqCst);
         }
 
         /// `of`'s peer `at`, reached over the link.
@@ -5973,6 +6295,7 @@ mod tests {
         flow: &mut watch::Receiver<Flow>,
         held: &AtomicUsize,
         waits: &AtomicUsize,
+        cuts: &AtomicUsize,
     ) -> std::io::Result<()> {
         let mut hello = [0u8; crate::tcp::HELLO_BYTES];
         down.read_exact(&mut hello).await?;
@@ -6059,12 +6382,124 @@ mod tests {
                     held.fetch_add(1, Ordering::Relaxed);
                     let _ = flow.wait_for(|f| *f != Flow::Stall).await;
                 }
+                let cut = len > 0
+                    && cuts
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_sub(1))
+                        .is_ok();
+                if cut {
+                    tokio::io::copy(&mut (&mut up).take(CUT_AFTER), &mut down).await?;
+                    // The server learns that its stream failed before the reader does.
+                    drop(up);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    return Ok(());
+                }
                 let sent = tokio::io::copy(&mut (&mut up).take(len), &mut down).await?;
                 if sent < len {
                     return Ok(());
                 }
             }
         }
+    }
+
+    /// An agent that pulls over one stream, so that a descriptor of [`ONE_STRIPE`] bytes is one
+    /// stripe, more than a link's buffers hold.
+    fn one_stream(name: &str) -> Agent {
+        let cfg = AgentConfig {
+            listen: Some("127.0.0.1:0".into()),
+            tcp_streams: Some(1),
+            ..AgentConfig::default()
+        };
+        Agent::new(name, cfg).unwrap()
+    }
+
+    const ONE_STRIPE: usize = 32 << 20;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_deferred_read_over_a_link_cut_once_lands_its_sums_once_and_reports_the_retry() {
+        let (src, dst) = (listening("src"), one_stream("dst"));
+        let want = pattern(ONE_STRIPE, 61);
+        let from = src.register_vec(want.clone());
+        let descs = cut(&from, ONE_STRIPE as u64, true);
+        let grant = src.expose(&descs, ExposeOpts::read(T)).unwrap();
+        let link = Link::to(&src, Flow::Open).await;
+        link.cut_next(1);
+        let into = dst.register_vec(vec![0; ONE_STRIPE]);
+        let mut opts = ReqOpts::new(T);
+        opts.verify = Verify::Deferred;
+        let read = Side::Remote(link.peer(&dst, &src), grant);
+        let req = dst.request(read, Side::Local(into.descs()), opts);
+        let report = req.unwrap().post().unwrap().done().await.unwrap();
+        assert!(bytes_of(&into) == want);
+        assert_eq!(report.mismatches(), []);
+        let sum = Sum::Crc32c(crc32c::crc32c(&want));
+        let landed = LandedSum {
+            desc: 0,
+            got: sum,
+            expected: Some(sum),
+        };
+        assert_eq!(report.sums, [landed]);
+        assert_eq!(report.armed_sums, [None]);
+        let wasted = CUT_AFTER;
+        let counted = (report.retries, report.retried_stripes, report.retried_bytes);
+        assert_eq!(counted, (1, 1, wasted));
+        assert_eq!(dst.stats().tcp_retries, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_whose_pull_fails_leaves_its_grant_for_the_next_write_which_lands() {
+        let (engine, node) = (listening("engine"), one_stream("node"));
+        let want = pattern(ONE_STRIPE, 62);
+        let from = engine.register_vec(want.clone());
+        let source = engine.expose(&cut(&from, ONE_STRIPE as u64, true), ExposeOpts::read(T));
+        let source = source.unwrap();
+        let into = node.register_vec(vec![0; ONE_STRIPE]);
+        let target = node.expose(&cut(&into, ONE_STRIPE as u64, false), ExposeOpts::write(T));
+        let target = target.unwrap();
+        let link = Link::to(&engine, Flow::Open).await;
+        let write = |notify: &[u8]| {
+            let (target, source) = (target.clone(), source.clone());
+            let from = link.peer(&node, &engine);
+            let notify = Some(notify.to_vec());
+            let deadline = Instant::now() + T;
+            node.0
+                .clone()
+                .take_write(target, source, from, notify, deadline)
+        };
+        // Every attempt at the stripe is cut: the write fails, and tells nothing.
+        link.cut_next(usize::MAX);
+        let got = write(b"cut").await;
+        assert!(matches!(got, Err(Error::PeerFailed(_))), "{got:?}");
+        assert_eq!(node.notifications().try_recv(), None);
+        // The grant's one use and the source's bytes are still there for the next write.
+        link.cut_next(1);
+        write(b"retried").await.unwrap();
+        assert!(bytes_of(&into) == want);
+        let told = node.notifications().try_recv().unwrap();
+        assert_eq!(told.bytes, b"retried");
+        assert_eq!(told.verified, Vec::<usize>::new());
+        // That write spent the use.
+        let again = write(b"again").await;
+        assert!(matches!(again, Err(Error::Revoked)), "{again:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_source_whose_stripe_is_cut_once_is_not_failed_by_a_read_of_copies() {
+        let (src, dst) = (listening("src"), one_stream("dst"));
+        let want = pattern(ONE_STRIPE, 63);
+        let from = src.register_vec(want.clone());
+        let grant = src.expose(&cut(&from, ONE_STRIPE as u64, true), ExposeOpts::read(T));
+        let link = Link::to(&src, Flow::Open).await;
+        link.cut_next(1);
+        let into = dst.register_vec(vec![0; ONE_STRIPE]);
+        let copies = Side::Copies(vec![vec![(link.peer(&dst, &src), grant.unwrap())]]);
+        let req = dst.request(copies, Side::Local(into.descs()), ReqOpts::new(T));
+        let report = req.unwrap().post().unwrap().done().await.unwrap();
+        assert!(bytes_of(&into) == want);
+        let [source] = &report.sources[..] else {
+            panic!("{report:?}")
+        };
+        assert!(source.failed.is_none(), "{source:?}");
+        assert_eq!((source.descs, dst.stats().tcp_retries), (1, 1));
     }
 
     /// The state of `posted`, a read of copies, once `done` holds of it.
@@ -7708,7 +8143,9 @@ mod tests {
         let (to_a, to_b) = (to_a as u64, to_b as u64);
         nic_stats_eventually(&a, &[("lo-a", to_a, to_b)]).await;
         nic_stats_eventually(&b, &[("lo-b", to_b, to_a)]).await;
-        assert_eq!(a.stats().tcp_streams, crate::tcp::STREAMS);
+        let devices = a.topology().devices().len();
+        let streams = crate::tcp::default_streams(&[nic("lo-a", "127.0.0.1")], devices);
+        assert_eq!(a.stats().tcp_streams, streams);
         // A's metadata lists its NIC's address.
         let lo_a = LocalAddr {
             addr: "127.0.0.1".parse().unwrap(),
@@ -7748,7 +8185,8 @@ mod tests {
         let host: Vec<&str> = (a.topology().nics()).map(|n| n.name.as_str()).collect();
         assert_eq!(names, host);
         let host: Vec<Nic> = a.topology().nics().cloned().collect();
-        assert_eq!(stats.tcp_streams, crate::tcp::streams_for(&host));
+        let devices = a.topology().devices().len();
+        assert_eq!(stats.tcp_streams, default_streams(&host, devices));
         // Two 200 Gb/s NICs named in the config.
         let fast = Nic {
             kind: crate::topology::NicKind::Physical,
@@ -7763,20 +8201,22 @@ mod tests {
             },
         ];
         let cfg = AgentConfig {
-            nics: Some(two),
+            nics: Some(two.clone()),
             ..AgentConfig::default()
         };
         let a = Agent::new("a", cfg.clone()).unwrap();
         let names: Vec<String> = (a.stats().nics.into_iter()).map(|n| n.nic).collect();
+        let streams = default_streams(&two, a.topology().devices().len());
         assert_eq!(
             (names, a.stats().tcp_streams),
-            (vec!["ens5".into(), "ens6".into()], 128)
+            (vec!["ens5".into(), "ens6".into()], streams)
         );
         let cfg = AgentConfig {
             tcp_streams: Some(4),
             ..cfg
         };
-        assert_eq!(Agent::new("a", cfg).unwrap().stats().tcp_streams, 4);
+        let stats = Agent::new("a", cfg).unwrap().stats();
+        assert_eq!((stats.tcp_streams, stats.tcp_sources), (4, 8));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

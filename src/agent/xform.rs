@@ -469,7 +469,7 @@ impl Work {
         // SAFETY: the input has landed and the output is the request's alone, written only here.
         let (input, output) = unsafe { (self.input.bytes(), self.output.bytes_mut()) };
         if let Some(expected @ Sum::Crc32c(want)) = self.check {
-            let got = crc32c::crc32c(input);
+            let got = crate::sums::crc32c(input);
             if got != want {
                 return Err(Error::Integrity {
                     desc: self.index,
@@ -495,7 +495,7 @@ impl Work {
                 return Err(failed(format!("panicked: {msg}")));
             }
         }
-        Ok(self.crc.then(|| crc32c::crc32c(output)))
+        Ok(self.crc.then(|| crate::sums::crc32c(output)))
     }
 }
 

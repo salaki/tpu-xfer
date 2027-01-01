@@ -26,4 +26,4 @@ only slows a transfer down, is better reported as an ordinary issue.
 
 ## Supported versions
 
-tpu-xfer is before 0.1. Fixes go to `main` and to the next release; older versions get no fixes.
+tpu-xfer is before 1.0. Fixes go to `main` and to the next release; older versions get no fixes.

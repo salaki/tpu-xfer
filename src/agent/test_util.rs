@@ -27,6 +27,31 @@ pub(super) fn bytes_of(region: &Region) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(mem.addr as *const u8, mem.len as usize) }.to_vec()
 }
 
+/// Writes `bytes` into `region` at `at`, while no request reads or writes them.
+pub(super) fn fill(region: &Region, at: usize, bytes: &[u8]) {
+    let mem = &region.0.mem;
+    assert!(at + bytes.len() <= mem.len as usize);
+    // SAFETY: the region's memory, which no request touches meanwhile, and the range is inside it.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), (mem.addr as *mut u8).add(at), bytes.len())
+    };
+}
+
+/// The bytes `agent`'s data server has sent, once they have settled: a server counts a stripe
+/// once its write returns, which may be after the reader has it.
+pub(super) async fn sent(agent: &Agent) -> u64 {
+    let total = || agent.stats().nics.iter().map(|n| n.sent).sum::<u64>();
+    let mut last = total();
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = total();
+        if now == last {
+            return now;
+        }
+        last = now;
+    }
+}
+
 /// `of`'s peer `at`, one of another process's, which `of` reaches over tcp, if `tcp`.
 pub(super) fn peer_of(of: &Agent, at: &Agent, tcp: bool) -> Peer {
     let mut peer = of.load_remote(&at.local_meta()).unwrap();

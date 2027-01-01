@@ -72,13 +72,19 @@ use crate::sums::CrcTime;
 use crate::topology::{Nic, NicKind};
 use crate::{Error, Sum, WIRE_VERSION};
 
+#[cfg(test)]
+mod idle_tests;
 mod push;
 #[cfg(test)]
 mod read_path_tests;
+#[cfg(test)]
+mod retry_tests;
+mod sources;
 mod warm;
 mod window;
 
 use push::ArmsPushed;
+use sources::Sources;
 pub use warm::{Warmed, WARM_REQUEST_BYTES};
 use window::PullWindow;
 
@@ -115,6 +121,58 @@ pub const MIN_STRIPE_BYTES: usize = 1 << 20;
 /// The bytes of a stripe received at a time when its CRC-32C is taken as it lands: each piece is
 /// summed while it is still in cache.
 const CRC_PIECE_BYTES: usize = 256 << 10;
+/// The attempts a stripe makes at most, its first included.
+const STRIPE_TRIES: u32 = 4;
+/// The bounds of the time a stripe's probe of its arm may take, which is eight round trips of the
+/// server's.
+const PROBE_MIN: Duration = Duration::from_millis(200);
+const PROBE_MAX: Duration = Duration::from_secs(5);
+/// The bounds of the time an idle stream is kept, which is four times the gap at which idle
+/// streams are used again: a stream idle for longer than the gaps its peer has been seen to come
+/// back after is not likely to be used.
+const IDLE_MIN: Duration = Duration::from_secs(10);
+const IDLE_MAX: Duration = Duration::from_secs(300);
+/// How often idle streams are looked for.
+const IDLE_SWEEP: Duration = Duration::from_millis(2500);
+
+/// A moving average of the gaps at which idle streams were used again, in microseconds: 0 before
+/// the first.
+#[derive(Default)]
+struct Reuse(AtomicU64);
+
+impl Reuse {
+    fn observe(&self, gap: Duration) {
+        average(&self.0, gap.as_micros() as u64);
+    }
+
+    /// How long a stream may be idle before it is closed.
+    fn limit(&self) -> Duration {
+        let gap = Duration::from_micros(self.0.load(Ordering::Relaxed));
+        (4 * gap).clamp(IDLE_MIN, IDLE_MAX)
+    }
+}
+
+/// Idle streams, each with the time it went idle.
+type Kept = Mutex<Vec<(TcpStream, Instant)>>;
+
+fn keep(pool: &Kept, conn: TcpStream) {
+    pool.lock().unwrap().push((conn, Instant::now()));
+}
+
+/// The stream that went idle last, if any, which its peer may have closed since.
+fn reuse(pool: &Kept, gaps: &Reuse) -> Option<TcpStream> {
+    let (conn, since) = pool.lock().unwrap().pop()?;
+    gaps.observe(since.elapsed());
+    Some(conn)
+}
+
+/// Closes the streams of `pool` that have been idle for longer than `limit` at `now`; how many.
+fn reap(pool: &Kept, now: Instant, limit: Duration) -> usize {
+    let mut kept = pool.lock().unwrap();
+    let before = kept.len();
+    kept.retain(|(_, since)| now.saturating_duration_since(*since) <= limit);
+    before - kept.len()
+}
 /// The fewest streams to a server a client uses at once ([`streams_for`]), those of a host with
 /// no physical data NIC, such as a pod whose `eth0` is a veth: TCP between two v5p or 7x hosts
 /// reaches one link's line rate, about 21.6 GB/s, from 16 streams one way, and both ways at once
@@ -141,6 +199,41 @@ pub fn streams_for(nics: &[Nic]) -> usize {
     let by_link = STREAMS_PER_LINK * links;
     let queues: usize = nics.iter().map(|n| n.rx_queues.max(n.tx_queues)).sum();
     by_link.max(queues).clamp(STREAMS, MAX_STREAMS)
+}
+
+/// The most servers [`sources_for`] has a client pull from at once, of streams enough to fill its
+/// links. On 7x (128 streams a server), one host's gather of 16 GiB from 1 and 3 others ran at
+/// 42.4 and 43.2 GB/s, from 7 at 34.2, from 15 at 11.7 and from 31 at 10.6, while plain TCP from 31
+/// into one host ran at 48.5 over 62 streams; from 31 at 8 streams each, 248 streams in all, the
+/// gather still ran at 15.8. What slows a gather is the count of servers it pulls from at once, not
+/// the streams alone; 4 is the nearest power of two above the last count that ran at the rate of
+/// one.
+const SOURCES: usize = 4;
+
+/// The most servers a client pulls stripes from at once, of `streams` streams to each:
+/// `SOURCES`, or more where their streams together would be fewer than [`STREAMS`], the streams
+/// that fill a host's links. A gather from more servers pulls from each further one as an
+/// earlier one's pulls end.
+pub fn sources_for(streams: usize) -> usize {
+    SOURCES.max(STREAMS.div_ceil(streams))
+}
+
+/// The fewest and the most streams [`default_streams`] gives a host with no accelerator.
+const NODE_STREAMS_MIN: usize = 2;
+const NODE_STREAMS_MAX: usize = 4;
+
+/// The streams to a server that a client on `nics`, a host's data NICs, uses at once if the host
+/// has `accelerators` (TPU functions): [`streams_for`] them, or if it has none, a queue of theirs
+/// each, from `NODE_STREAMS_MIN` to `NODE_STREAMS_MAX`. A host with no accelerator moves host
+/// memory with many peers at once, whose streams together fill its links, so each peer's bytes
+/// need only a stream for each queue of the NIC, which receive side scaling spreads; the streams
+/// that fill one link from one peer would be held, and served, for each of its peers.
+pub fn default_streams(nics: &[Nic], accelerators: usize) -> usize {
+    if accelerators > 0 {
+        return streams_for(nics);
+    }
+    let queues: usize = nics.iter().map(|n| n.rx_queues.max(n.tx_queues)).sum();
+    queues.clamp(NODE_STREAMS_MIN, NODE_STREAMS_MAX)
 }
 
 /// The Mb/s of the physical links of `nics`: a virtual interface's speed is nominal, no link's.
@@ -226,10 +319,15 @@ struct Arm {
     token: Token,
     bytes: Lent,
     deadline: Instant,
-    /// Bytes not yet sent: the arm is consumed at 0.
+    /// Bytes not yet sent: the arm is consumed at 0. The bytes of a stripe being sent are
+    /// counted here until its send has returned.
     left: u64,
+    /// The bytes of `left` that stripes being sent have taken, which no other request is given.
+    in_flight: u64,
     /// The bytes left when the arm was made: a pull has taken some once fewer are left.
     whole: u64,
+    /// Which arm of its uuid this is: a stripe's end counts only for the arm that gave it.
+    generation: u64,
     /// Of bytes their lender may take back ([`ChunkServer::arm_stoppable`]): set once it does.
     stop: Option<watch::Receiver<bool>>,
     /// The sum the bytes were armed with, if any, answered at `SUM_ASK`.
@@ -262,6 +360,8 @@ struct Table {
     subs: HashMap<u64, Vec<push::Sub>>,
     /// The subscriptions made, which gives each its id.
     subscriptions: u64,
+    /// The arms made, which gives each its generation.
+    made: u64,
 }
 
 impl Table {
@@ -292,8 +392,10 @@ impl Table {
     }
 
     /// Arms `uuid` with `arm`, once the arms past their deadline are dropped; the arm it replaces.
-    fn insert(&mut self, uuid: u64, arm: Arm) -> Option<Arm> {
+    fn insert(&mut self, uuid: u64, mut arm: Arm) -> Option<Arm> {
         self.expire();
+        self.made += 1;
+        arm.generation = self.made;
         self.gone.remove(&uuid);
         self.arrived(uuid, &arm);
         self.deadlines.push(Reverse((arm.deadline, uuid)));
@@ -322,13 +424,60 @@ impl Table {
 
 /// What a request for a stripe gets.
 enum Taken {
-    /// The arm's bytes, and what stops the stripe's sending once their lender takes them back.
-    Bytes(Lent, Option<watch::Receiver<bool>>),
+    /// The arm's bytes, what stops the stripe's sending once their lender takes them back, and
+    /// the stripe's hold on the arm's bytes.
+    Bytes(Lent, Option<watch::Receiver<bool>>, Reserved),
     /// The uuid is not armed yet.
     Unarmed,
     Status(u8),
     /// The arm's sum, asked for at `SUM_ASK`.
     Sum(Option<Sum>),
+}
+
+/// A stripe's hold on bytes of its arm while the stripe is sent: the arm counts them sent
+/// ([`Self::commit`]) only once the send has returned, and gives them to another request again if
+/// the send fails or is dropped.
+struct Reserved {
+    arms: Arc<Arms>,
+    uuid: u64,
+    generation: u64,
+    len: u64,
+    committed: bool,
+}
+
+impl Reserved {
+    /// Counts the stripe's bytes sent, consuming the arm if they were its last.
+    fn commit(mut self) {
+        self.committed = true;
+        let mut table = self.arms.table.lock().unwrap();
+        let Some(arm) = self.held(&mut table) else {
+            return;
+        };
+        arm.in_flight -= self.len;
+        arm.left -= self.len;
+        if arm.left == 0 {
+            table.remove(self.uuid);
+        }
+    }
+
+    /// The arm the hold is on, unless it has been replaced or has gone.
+    fn held<'a>(&self, table: &'a mut Table) -> Option<&'a mut Arm> {
+        let arm = table.live.get_mut(&self.uuid)?;
+        (arm.generation == self.generation).then_some(arm)
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let arms = self.arms.clone();
+        let mut table = arms.table.lock().unwrap();
+        if let Some(arm) = self.held(&mut table) {
+            arm.in_flight -= self.len;
+        }
+    }
 }
 
 /// `sum` as it follows the `OK` of a request at `SUM_ASK`.
@@ -367,21 +516,105 @@ pub(crate) enum Watched {
 #[derive(Default)]
 struct Arms {
     table: Mutex<Table>,
-    /// Told of every new arm.
+    /// Told of every new arm and every uuid disarmed.
     armed: Notify,
     sent: ByAddr,
     /// The token of the server's warm-up arm.
     warm: Token,
     /// Bytes of the warm-up arm sent.
     warmed: AtomicU64,
+    /// The streams open, by id, which the idle ones are closed from.
+    conns: Mutex<HashMap<u64, Conn>>,
+    next_conn: AtomicU64,
+    /// The gaps at which idle streams of clients were used again.
+    gaps: Reuse,
+}
+
+/// A client's stream to the server, as the server's reaper sees it.
+struct Conn {
+    /// Since when the stream has waited for its client's next request, if it does.
+    idle_since: Option<Instant>,
+    /// Whether the stream has had a request.
+    served: bool,
+    close: Arc<Notify>,
+}
+
+/// A stream's place in the server's table of them, which it leaves when dropped.
+struct OpenConn {
+    arms: Arc<Arms>,
+    id: u64,
+    close: Arc<Notify>,
+}
+
+impl OpenConn {
+    /// Marks the stream as waiting for a request.
+    fn idle(&self) {
+        let mut conns = self.arms.conns.lock().unwrap();
+        if let Some(c) = conns.get_mut(&self.id) {
+            c.idle_since = Some(Instant::now());
+        }
+    }
+
+    /// Marks the stream as serving a request, which an idle stream's use again is of its gap.
+    fn busy(&self) {
+        let mut conns = self.arms.conns.lock().unwrap();
+        let Some(c) = conns.get_mut(&self.id) else {
+            return;
+        };
+        if let (Some(since), true) = (c.idle_since.take(), c.served) {
+            self.arms.gaps.observe(since.elapsed());
+        }
+        c.served = true;
+    }
+
+    /// Resolves once the server's reaper closes the stream.
+    async fn closed(&self) {
+        self.close.notified().await;
+    }
+}
+
+impl Drop for OpenConn {
+    fn drop(&mut self) {
+        self.arms.conns.lock().unwrap().remove(&self.id);
+    }
 }
 
 impl Arms {
-    /// The bytes of stripe `offset`+`len` of arm `uuid` if `token` is its and it is live, the
-    /// arm consumed once its last byte is taken; `OK` alone for a stripe of no bytes, and the
-    /// arm's sum for one at `SUM_ASK`; `Unarmed` if `uuid` was never armed, is forgotten or was
-    /// withdrawn untaken; else the status to answer.
-    fn take(&self, uuid: u64, token: &Token, offset: u64, len: u64) -> Taken {
+    /// Enters a new stream in the table of the streams open.
+    fn open_conn(self: &Arc<Self>) -> OpenConn {
+        let id = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        let close = Arc::new(Notify::new());
+        let conn = Conn {
+            idle_since: None,
+            served: false,
+            close: close.clone(),
+        };
+        self.conns.lock().unwrap().insert(id, conn);
+        OpenConn {
+            arms: self.clone(),
+            id,
+            close,
+        }
+    }
+
+    /// Tells each stream that has waited for a request for longer than the gaps of its clients
+    /// allow, at `now`, to close; how many. A stream serving a request, or waiting for an arm, is
+    /// not told.
+    fn reap(&self, now: Instant) -> usize {
+        let limit = self.gaps.limit();
+        let conns = self.conns.lock().unwrap();
+        (conns.values())
+            .filter(|c| (c.idle_since).is_some_and(|t| now.saturating_duration_since(t) > limit))
+            .map(|c| c.close.notify_one())
+            .count()
+    }
+
+    /// The bytes of stripe `offset`+`len` of arm `uuid` if `token` is its and it is live, with the
+    /// stripe's hold on them, which consumes the arm once its last byte is committed; `OK` alone
+    /// for a stripe of no bytes, and the arm's sum for one at `SUM_ASK`; `Unarmed` if `uuid` was
+    /// never armed, is forgotten or was withdrawn untaken; else the status to answer, `OUT_OF_RANGE`
+    /// too of a stripe that the bytes held by stripes being sent leave too few for.
+    fn take(self: &Arc<Self>, uuid: u64, token: &Token, offset: u64, len: u64) -> Taken {
         let mut table = self.table.lock().unwrap();
         let Some(arm) = table.live.get_mut(&uuid) else {
             if table.gone.contains_key(&uuid) {
@@ -396,18 +629,21 @@ impl Arms {
             return Taken::Sum(arm.sum);
         }
         let size = slice(&arm.bytes).len() as u64;
-        if offset.checked_add(len).is_none_or(|end| end > size) || len > arm.left {
+        if offset.checked_add(len).is_none_or(|end| end > size) || len > arm.left - arm.in_flight {
             return Taken::Status(OUT_OF_RANGE);
         }
         if len == 0 {
             return Taken::Status(OK);
         }
-        let taken = Taken::Bytes(arm.bytes.clone(), arm.stop.clone());
-        arm.left -= len;
-        if arm.left == 0 {
-            table.remove(uuid);
-        }
-        taken
+        arm.in_flight += len;
+        let held = Reserved {
+            arms: self.clone(),
+            uuid,
+            generation: arm.generation,
+            len,
+            committed: false,
+        };
+        Taken::Bytes(arm.bytes.clone(), arm.stop.clone(), held)
     }
 
     /// Each of `uuids` armed or refused for `token` now, by its index, as a watch answers them:
@@ -554,7 +790,7 @@ impl ChunkServer {
             ..Arms::default()
         });
         let answer: Arc<[u8]> = hello_answer(&data_addrs).into();
-        let accepts = (listeners.into_iter())
+        let mut accepts: Vec<JoinHandle<()>> = (listeners.into_iter())
             .map(|l| {
                 let (arms, answer) = (arms.clone(), answer.clone());
                 tokio::spawn(async move {
@@ -565,6 +801,16 @@ impl ChunkServer {
                 })
             })
             .collect();
+        let swept = Arc::downgrade(&arms);
+        accepts.push(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(IDLE_SWEEP).await;
+                let Some(arms) = swept.upgrade() else {
+                    return;
+                };
+                arms.reap(Instant::now());
+            }
+        }));
         Ok(Self {
             addr,
             data_addrs,
@@ -619,7 +865,9 @@ impl ChunkServer {
             bytes,
             deadline,
             left,
+            in_flight: 0,
             whole: left,
+            generation: 0,
             stop,
             sum,
         };
@@ -632,15 +880,20 @@ impl ChunkServer {
     /// Takes one whole use of arm `uuid`, of `len` bytes, for `token` within this process, as a
     /// pull of all of it would: whether the arm served it.
     pub(crate) fn take_whole(&self, uuid: u64, token: &Token, len: u64) -> bool {
-        matches!(
-            self.arms.take(uuid, token, 0, len),
-            Taken::Bytes(..) | Taken::Status(OK)
-        )
+        match self.arms.take(uuid, token, 0, len) {
+            Taken::Bytes(_, _, held) => {
+                held.commit();
+                true
+            }
+            taken => matches!(taken, Taken::Status(OK)),
+        }
     }
 
     /// Whether `uuid` was armed and not yet consumed; a request for it is refused from now.
     pub fn disarm(&self, uuid: u64) -> bool {
         let arm = self.arms.table.lock().unwrap().remove(uuid);
+        // A request waiting for the uuid is refused now, not when another uuid is armed.
+        self.arms.armed.notify_waiters();
         arm.is_some()
     }
 
@@ -651,7 +904,10 @@ impl ChunkServer {
         let arm = {
             let mut table = self.arms.table.lock().unwrap();
             let arm = table.live.remove(&uuid);
-            if arm.as_ref().is_some_and(|a| a.left < a.whole) {
+            if arm
+                .as_ref()
+                .is_some_and(|a| a.left < a.whole || a.in_flight > 0)
+            {
                 table.mark_gone(uuid, Instant::now());
             }
             arm
@@ -679,6 +935,12 @@ impl ChunkServer {
     /// The token of the server's warm-up arm ([`ChunkClient::warm_up`]).
     pub fn warm_token(&self) -> Token {
         self.arms.warm
+    }
+
+    /// The streams open now.
+    #[cfg(test)]
+    fn open_streams(&self) -> usize {
+        self.arms.conns.lock().unwrap().len()
     }
 
     /// Bytes of the warm-up arm sent since the server started, which are not counted in
@@ -725,8 +987,18 @@ async fn serve(mut conn: TcpStream, arms: Arc<Arms>, answer: Arc<[u8]>) {
     if conn.write_all(&answer).await.is_err() {
         return;
     }
+    let open = arms.open_conn();
     let mut req = [0u8; REQUEST_BYTES];
-    while conn.read_exact(&mut req).await.is_ok() {
+    loop {
+        open.idle();
+        let read = tokio::select! {
+            r = conn.read_exact(&mut req) => r.is_ok(),
+            () = open.closed() => false,
+        };
+        if !read {
+            return;
+        }
+        open.busy();
         let uuid = u64::from_le_bytes(req[0..8].try_into().unwrap());
         let token: Token = req[8..24].try_into().unwrap();
         let offset = u64::from_le_bytes(req[24..32].try_into().unwrap());
@@ -769,7 +1041,7 @@ async fn serve(mut conn: TcpStream, arms: Arc<Arms>, answer: Arc<[u8]>) {
         };
         let sent = match taken {
             Taken::Unarmed => unreachable!("waited for"),
-            Taken::Bytes(bytes, stop) => {
+            Taken::Bytes(bytes, stop, held) => {
                 let part = &slice(&bytes)[offset as usize..(offset + len) as usize];
                 let send = async {
                     conn.write_all(&[OK]).await?;
@@ -786,6 +1058,7 @@ async fn serve(mut conn: TcpStream, arms: Arc<Arms>, answer: Arc<[u8]>) {
                 };
                 if sent.is_ok() {
                     arms.sent.add(local.ip(), len);
+                    held.commit();
                 }
                 sent
             }
@@ -994,7 +1267,7 @@ struct Route {
     to: String,
     /// The NUMA node of the local NIC the route leaves from, if known.
     node: Option<u32>,
-    idle: Mutex<Vec<TcpStream>>,
+    idle: Kept,
 }
 
 /// The streams to one server: at most `streams` at once carrying stripes, over its routes; and the
@@ -1013,9 +1286,22 @@ struct Peer {
     received: Arc<ByAddr>,
     crc_time: Arc<CrcTime>,
     permits: Arc<Semaphore>,
-    idle_waits: Mutex<Vec<TcpStream>>,
+    idle_waits: Kept,
+    /// The gaps at which the server's idle streams, of stripes and of waits, were used again.
+    gaps: Reuse,
     /// The bound on the bytes pulled from the server and not landed, if the client has one.
     window: Option<PullWindow>,
+    /// A moving average of the round trip to the server, in microseconds, from the streams opened
+    /// to it: 0 before the first.
+    rtt_us: AtomicU64,
+    /// A moving average of the rate at which a stripe's bytes landed, in bytes a second: 0 before
+    /// the first stripe landed.
+    rate: AtomicU64,
+    /// When the last probe of the server's arms ended, and whether it found the arm live: the
+    /// stripes that failed before it share its answer. Held while a probe runs.
+    recovery: tokio::sync::Mutex<Option<(Instant, bool)>>,
+    /// The retries of all the client's stripes.
+    retries: Arc<AtomicU64>,
 }
 
 /// A new stream to `addr`, from `bind` if given.
@@ -1083,10 +1369,13 @@ impl Peer {
     /// A new stream to the server's address `to`, from `from` if given, its hello sent and
     /// answered; the first answer sets the routes.
     async fn open(&self, from: Option<IpAddr>, to: &str) -> Result<TcpStream, PullError> {
+        let t0 = Instant::now();
         let mut c = open(to, from).await?;
         c.write_all(&HELLO).await?;
         let listed = read_hello_answer(&mut c, to).await?;
         self.routes.get_or_init(|| self.routes_to(listed));
+        // A connection and a hello with its answer are two round trips.
+        average(&self.rtt_us, (t0.elapsed() / 2).as_micros() as u64);
         Ok(c)
     }
 
@@ -1120,12 +1409,13 @@ impl Peer {
         self.routes.get().expect("a stream to the server opened")
     }
 
-    /// An idle stream of `route`, or a new one.
-    async fn stripe_stream(&self, route: &Route) -> Result<TcpStream, PullError> {
-        let kept = route.idle.lock().unwrap().pop();
+    /// An idle stream of `route`, which the server may have closed since it was kept, or a new
+    /// one; whether it was kept.
+    async fn stripe_stream(&self, route: &Route) -> Result<(TcpStream, bool), PullError> {
+        let kept = reuse(&route.idle, &self.gaps);
         match kept {
-            Some(c) => Ok(c),
-            None => self.open(route.from, &route.to).await,
+            Some(c) => Ok((c, true)),
+            None => Ok((self.open(route.from, &route.to).await?, false)),
         }
     }
 
@@ -1135,19 +1425,38 @@ impl Peer {
     /// (`SUM_ASK`) and returns it; else waits as a server or relay that knows no sums answers, and
     /// returns `None`. A stream that fails, or whose wait is dropped, is closed rather than kept.
     async fn armed(&self, uuid: u64, token: &Token, sum: bool) -> Result<Option<Sum>, PullError> {
-        let kept = self.idle_waits.lock().unwrap().pop();
-        let mut conn = match kept {
-            Some(c) => c,
-            None => self.open(self.bind, &self.addr).await?,
-        };
-        let got = if sum {
-            ask_sum(&mut conn, uuid, token).await?
-        } else {
-            ask(&mut conn, uuid, token, 0, 0).await?;
-            None
-        };
-        self.idle_waits.lock().unwrap().push(conn);
+        let (mut conn, pooled) = self.wait_stream().await?;
+        let mut asked = Self::ask_armed(&mut conn, uuid, token, sum).await;
+        if pooled && matches!(asked, Err(PullError::Io(_))) {
+            conn = self.open(self.bind, &self.addr).await?;
+            asked = Self::ask_armed(&mut conn, uuid, token, sum).await;
+        }
+        let got = asked?;
+        keep(&self.idle_waits, conn);
         Ok(got)
+    }
+
+    async fn ask_armed(
+        conn: &mut TcpStream,
+        uuid: u64,
+        token: &Token,
+        sum: bool,
+    ) -> Result<Option<Sum>, PullError> {
+        if sum {
+            return ask_sum(conn, uuid, token).await;
+        }
+        ask(conn, uuid, token, 0, 0).await?;
+        Ok(None)
+    }
+
+    /// An idle stream for a wait, which the server may have closed since it was kept, or a new
+    /// one.
+    async fn wait_stream(&self) -> Result<(TcpStream, bool), PullError> {
+        let kept = reuse(&self.idle_waits, &self.gaps);
+        match kept {
+            Some(c) => Ok((c, true)),
+            None => Ok((self.open(self.bind, &self.addr).await?, false)),
+        }
     }
 
     /// The arms of `uuids` under `token` as the server's answer to a watch of them gives them, once
@@ -1157,11 +1466,7 @@ impl Peer {
         uuids: &[u64],
         token: &Token,
     ) -> Result<Vec<(usize, Watched)>, PullError> {
-        let kept = self.idle_waits.lock().unwrap().pop();
-        let mut conn = match kept {
-            Some(c) => c,
-            None => self.open(self.bind, &self.addr).await?,
-        };
+        let (mut conn, pooled) = self.wait_stream().await?;
         let mut req = Vec::with_capacity(REQUEST_BYTES + 8 * uuids.len());
         req.extend_from_slice(&(uuids.len() as u64).to_le_bytes());
         req.extend_from_slice(token);
@@ -1170,9 +1475,13 @@ impl Peer {
         for u in uuids {
             req.extend_from_slice(&u.to_le_bytes());
         }
-        conn.write_all(&req).await?;
         let mut status = [0u8; 1];
-        conn.read_exact(&mut status).await?;
+        let mut first = send_and_read(&mut conn, &req, &mut status).await;
+        if pooled && first.is_err() {
+            conn = self.open(self.bind, &self.addr).await?;
+            first = send_and_read(&mut conn, &req, &mut status).await;
+        }
+        first?;
         match status[0] {
             OK => {}
             REFUSED => return Err(PullError::Refused),
@@ -1185,7 +1494,7 @@ impl Peer {
         conn.read_exact(&mut count).await?;
         let mut rows = vec![0u8; u32::from_le_bytes(count) as usize * WATCH_ROW_BYTES];
         conn.read_exact(&mut rows).await?;
-        self.idle_waits.lock().unwrap().push(conn);
+        keep(&self.idle_waits, conn);
         let row = |r: &[u8; WATCH_ROW_BYTES]| {
             let (k, w) = push::watch_row(r);
             (k as usize, w)
@@ -1198,6 +1507,13 @@ impl Peer {
     /// `_permit`, and returns the stream's local address and, if `crc`, the bytes' CRC-32C, taken
     /// of each piece of `CRC_PIECE_BYTES` as it lands. A stream that fails, or whose stripe is
     /// dropped unfinished, is closed rather than kept.
+    ///
+    /// A stripe whose established stream fails is asked for again, up to `STRIPE_TRIES` attempts
+    /// and while `deadline` leaves it time, once a probe has found its arm live at the server: the
+    /// server counts a stripe's bytes sent only once its send has returned. A pooled stream that
+    /// fails before its stripe's answer is replaced once without an attempt counted, as one the
+    /// server closed while idle. An attempt answered `OUT_OF_RANGE` after one has failed, as the
+    /// arm still holds the failed attempt's bytes, counts as that failure.
     #[allow(clippy::too_many_arguments)]
     async fn stripe(
         &self,
@@ -1208,27 +1524,247 @@ impl Peer {
         part: &mut [u8],
         _permit: OwnedSemaphorePermit,
         crc: bool,
-    ) -> Result<(IpAddr, Option<u32>), PullError> {
+        deadline: Instant,
+    ) -> Result<Landed, PullError> {
         let route = &self.routes()[route];
-        let mut conn = self.stripe_stream(route).await?;
-        ask(&mut conn, uuid, token, offset, part.len() as u64).await?;
         let len = part.len() as u64;
-        let crc = if crc {
+        let (mut retries, mut wasted) = (0, 0);
+        let (mut cut, mut replaced, mut probed) = (None, false, None);
+        loop {
+            let (mut conn, pooled) = match probed.take() {
+                Some(conn) => (conn, false),
+                None => self.stripe_stream(route).await?,
+            };
+            let t0 = Instant::now();
+            let mut read = 0;
+            let got = self
+                .fetch(&mut conn, uuid, token, offset, part, crc, &mut read)
+                .await;
+            let (error, answered) = match got {
+                Ok(crc) => {
+                    average(&self.rate, (len as f64 / t0.elapsed().as_secs_f64()) as u64);
+                    let local = conn.local_addr()?.ip();
+                    self.received.add(local, len);
+                    keep(&route.idle, conn);
+                    return Ok(Landed {
+                        local,
+                        crc,
+                        retries,
+                        wasted,
+                    });
+                }
+                Err(Failed { error, answered }) => (error, answered),
+            };
+            match error {
+                PullError::Io(e) => cut = Some(e),
+                // The arm may still hold the bytes of an earlier attempt at this stripe, whose
+                // failure is then the stripe's.
+                PullError::OutOfRange { .. } if cut.is_some() => {}
+                error => return Err(error),
+            }
+            let failed_at = Instant::now();
+            wasted += read as u64;
+            if pooled && !answered && !replaced {
+                replaced = true;
+                probed = Some(self.open(route.from, &route.to).await?);
+                continue;
+            }
+            retries += 1;
+            let again = retries < STRIPE_TRIES && self.time_for_another(len, deadline, retries);
+            let probe = if again {
+                self.recover(route, uuid, token, failed_at).await
+            } else {
+                None
+            };
+            let Some(conn) = probe else {
+                return Err(PullError::Io(cut.expect("an attempt failed on its stream")));
+            };
+            probed = Some(conn);
+            self.retries.fetch_add(1, Ordering::Relaxed);
+            if retries > 1 {
+                tokio::time::sleep(self.backoff(retries, deadline)).await;
+            }
+        }
+    }
+
+    /// Asks for stripe `offset`+`len` of the arm on `conn`, and reads its bytes into `part`: their
+    /// CRC-32C if `crc`. `read` counts the bytes landed.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch(
+        &self,
+        conn: &mut TcpStream,
+        uuid: u64,
+        token: &Token,
+        offset: u64,
+        part: &mut [u8],
+        crc: bool,
+        read: &mut usize,
+    ) -> Result<Option<u32>, Failed> {
+        let asked = ask(conn, uuid, token, offset, part.len() as u64).await;
+        asked.map_err(|error| Failed {
+            error,
+            answered: false,
+        })?;
+        let body = async {
+            if !crc {
+                read_counting(conn, part, read).await?;
+                return Ok(None);
+            }
             let mut sum = 0;
             for piece in part.chunks_mut(CRC_PIECE_BYTES) {
-                conn.read_exact(piece).await?;
-                sum = self.crc_time.timed(|| crc32c::crc32c_append(sum, piece));
+                read_counting(conn, piece, read).await?;
+                sum = self
+                    .crc_time
+                    .timed(|| crate::sums::crc32c_append(sum, piece));
             }
-            Some(sum)
-        } else {
-            conn.read_exact(part).await?;
-            None
+            Ok(Some(sum))
         };
-        let local = conn.local_addr()?.ip();
-        self.received.add(local, len);
-        route.idle.lock().unwrap().push(conn);
-        Ok((local, crc))
+        body.await.map_err(|e: io::Error| Failed {
+            error: e.into(),
+            answered: true,
+        })
     }
+
+    /// Whether a stripe of `len` bytes that has failed `failures` times may be asked for again by
+    /// `deadline`: one retry with no rate of the server's to judge by, else if at least twice the
+    /// time its bytes take at the rate the server's stripes have landed at is left.
+    fn time_for_another(&self, len: u64, deadline: Instant, failures: u32) -> bool {
+        let rate = self.rate.load(Ordering::Relaxed);
+        if rate == 0 {
+            return failures <= 1;
+        }
+        let expected = Duration::from_secs_f64(len as f64 / rate as f64);
+        deadline.saturating_duration_since(Instant::now()) >= 2 * expected
+    }
+
+    /// How long the `failures`-th retry of a stripe waits: a random time up to twice the server's
+    /// round trip for each retry before it, and up to an eighth of the time left.
+    fn backoff(&self, failures: u32, deadline: Instant) -> Duration {
+        let rtt = Duration::from_micros(self.rtt_us.load(Ordering::Relaxed))
+            .max(Duration::from_millis(1));
+        let most = (rtt * 2u32.pow(failures - 1))
+            .min(deadline.saturating_duration_since(Instant::now()) / 8);
+        let unit = crate::agent::random::<8>();
+        most.mul_f64(u64::from_le_bytes(unit) as f64 / u64::MAX as f64)
+    }
+
+    /// A new stream of `route`, if arm `uuid` is live at the server after a stripe's stream failed
+    /// at `failed_at`: the stream that carried the probe, if this call made one. `None` if the
+    /// server refused the arm, did not answer within eight of its round trips, or could not be
+    /// reached. The stripes that failed from a probe's bound before a probe ended until it ended
+    /// share its answer, a live arm meaning a server that kept its arms, and an unreachable
+    /// server meaning one for all of them; a refusal is of the arm probed alone.
+    async fn recover(
+        &self,
+        route: &Route,
+        uuid: u64,
+        token: &Token,
+        failed_at: Instant,
+    ) -> Option<TcpStream> {
+        let rtt = Duration::from_micros(self.rtt_us.load(Ordering::Relaxed));
+        let bound = (8 * rtt).clamp(PROBE_MIN, PROBE_MAX);
+        let mut last = self.recovery.lock().await;
+        if let Some((at, live)) = *last {
+            if at + bound >= failed_at {
+                drop(last);
+                return match live {
+                    true => self.open(route.from, &route.to).await.ok(),
+                    false => None,
+                };
+            }
+        }
+        let probe = async {
+            let mut conn = self.open(route.from, &route.to).await?;
+            ask(&mut conn, uuid, token, 0, 0).await?;
+            Ok::<_, PullError>(conn)
+        };
+        match tokio::time::timeout(bound, probe).await {
+            Ok(Ok(conn)) => {
+                *last = Some((Instant::now(), true));
+                Some(conn)
+            }
+            // The server answered, for this arm only.
+            Ok(Err(PullError::Refused | PullError::OutOfRange { .. })) => None,
+            _ => {
+                *last = Some((Instant::now(), false));
+                None
+            }
+        }
+    }
+}
+
+/// How an attempt at a stripe failed: with `error`, before or after the server answered the
+/// request with `OK`.
+struct Failed {
+    error: PullError,
+    answered: bool,
+}
+
+/// What a stripe landed: the local address of its last stream, its CRC-32C if one was taken, the
+/// attempts after the first that ended in failure, and the bytes those attempts landed.
+struct Landed {
+    local: IpAddr,
+    crc: Option<u32>,
+    retries: u32,
+    wasted: u64,
+}
+
+/// Sends `req` on `conn` and reads the answer's first bytes into `head`.
+async fn send_and_read(conn: &mut TcpStream, req: &[u8], head: &mut [u8]) -> io::Result<()> {
+    conn.write_all(req).await?;
+    conn.read_exact(head).await?;
+    Ok(())
+}
+
+/// Fills `buf` from `conn`, adding the bytes of each read to `read`.
+async fn read_counting(conn: &mut TcpStream, buf: &mut [u8], read: &mut usize) -> io::Result<()> {
+    let mut at = 0;
+    while at < buf.len() {
+        let n = conn.read(&mut buf[at..]).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        at += n;
+        *read += n;
+    }
+    Ok(())
+}
+
+/// Moves `average` a quarter of the way to `sample`; sets it to `sample` if it holds none.
+fn average(average: &AtomicU64, sample: u64) {
+    let old = average.load(Ordering::Relaxed);
+    let new = if old == 0 {
+        sample
+    } else {
+        old - old / 4 + sample / 4
+    };
+    average.store(new.max(1), Ordering::Relaxed);
+}
+
+impl Peer {
+    fn holds_streams(&self) -> bool {
+        let routes = self.routes.get().map_or(&[][..], Vec::as_slice);
+        let idle = routes.iter().any(|r| !r.idle.lock().unwrap().is_empty());
+        idle || !self.idle_waits.lock().unwrap().is_empty()
+    }
+}
+
+/// Closes the streams of `peers` that have been idle for longer than the gaps they have been
+/// used again at allow, at `now`, and forgets the peers that no pull holds and that hold no
+/// stream; how many streams were closed.
+fn reap_peers(peers: &Mutex<HashMap<String, Arc<Peer>>>, now: Instant) -> usize {
+    let mut peers = peers.lock().unwrap();
+    let mut closed = 0;
+    for peer in peers.values() {
+        let limit = peer.gaps.limit();
+        closed += reap(&peer.idle_waits, now, limit);
+        for route in peer.routes.get().map_or(&[][..], Vec::as_slice) {
+            closed += reap(&route.idle, now, limit);
+        }
+    }
+    // A pull holds its peer, and `ChunkClient::peer` clones under this lock.
+    peers.retain(|_, p| Arc::strong_count(p) > 1 || p.holds_streams());
+    closed
 }
 
 /// Pulls chunks from chunk servers, `streams` streams of stripes at most to each and one more for
@@ -1243,6 +1779,11 @@ pub struct ChunkClient {
     crc_time: Arc<CrcTime>,
     peers: Arc<Mutex<HashMap<String, Arc<Peer>>>>,
     window: Option<u64>,
+    retries: Arc<AtomicU64>,
+    /// The servers the client pulls stripes from at once, at most [`sources_for`] its streams.
+    sources: Arc<Sources>,
+    /// Set once the task that closes idle streams has been started.
+    sweeper: Arc<OnceLock<()>>,
 }
 
 impl ChunkClient {
@@ -1261,6 +1802,9 @@ impl ChunkClient {
             crc_time: Arc::default(),
             peers: Arc::default(),
             window: None,
+            retries: Arc::default(),
+            sources: Sources::new(sources_for(streams)),
+            sweeper: Arc::default(),
         }
     }
 
@@ -1299,7 +1843,42 @@ impl ChunkClient {
         self.crc_time.seconds()
     }
 
+    /// The stripes asked for again since the client was made, after their stream failed.
+    pub(crate) fn retries(&self) -> u64 {
+        self.retries.load(Ordering::Relaxed)
+    }
+
+    /// The most servers the client pulls stripes from at once.
+    pub fn sources(&self) -> usize {
+        self.sources.most()
+    }
+
+    /// Has the client pull stripes from at most `most` servers at once, in place of
+    /// [`sources_for`] its streams.
+    #[cfg(any(test, feature = "python"))]
+    pub(crate) fn set_sources(&self, most: usize) {
+        self.sources.set_most(most);
+    }
+
+    /// The most servers the client has pulled stripes from at once.
+    #[cfg(test)]
+    pub(crate) fn sources_peak(&self) -> usize {
+        self.sources.peak()
+    }
+
     fn peer(&self, addr: &str) -> Arc<Peer> {
+        self.sweeper.get_or_init(|| {
+            let peers = Arc::downgrade(&self.peers);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(IDLE_SWEEP).await;
+                    let Some(peers) = peers.upgrade() else {
+                        return;
+                    };
+                    reap_peers(&peers, Instant::now());
+                }
+            });
+        });
         self.peers
             .lock()
             .unwrap()
@@ -1315,7 +1894,12 @@ impl ChunkClient {
                     crc_time: self.crc_time.clone(),
                     permits: Arc::new(Semaphore::new(self.streams)),
                     idle_waits: Mutex::default(),
+                    gaps: Reuse::default(),
                     window: self.window.map(PullWindow::new),
+                    rtt_us: AtomicU64::new(0),
+                    rate: AtomicU64::new(0),
+                    recovery: tokio::sync::Mutex::new(None),
+                    retries: self.retries.clone(),
                 })
             })
             .clone()
@@ -1330,7 +1914,7 @@ impl ChunkClient {
         let peer = self.peer(addr);
         if peer.idle_waits.lock().unwrap().is_empty() {
             let c = peer.open(peer.bind, &peer.addr).await?;
-            peer.idle_waits.lock().unwrap().push(c);
+            keep(&peer.idle_waits, c);
         }
         let routes = peer.routes();
         let n = routes.len();
@@ -1346,7 +1930,7 @@ impl ChunkClient {
         let mut failed = None;
         for (&k, c) in opens.iter().zip(opened) {
             match c {
-                Ok(c) => routes[k].idle.lock().unwrap().push(c),
+                Ok(c) => keep(&routes[k].idle, c),
                 Err(e) => {
                     failed.get_or_insert(e);
                 }
@@ -1476,6 +2060,8 @@ impl ChunkClient {
         let mut tasks: Vec<JoinHandle<_>> = Vec::new();
         let mut sizes: Vec<usize> = Vec::new();
         let mut awaited = 0;
+        // Held from the arm's being there until every stripe has ended, below.
+        let mut source = None;
         let pull = async {
             let asked = Instant::now();
             let sum = match arming {
@@ -1483,12 +2069,14 @@ impl ChunkClient {
                 Arming::Known(sum) => sum,
             };
             let waited = asked.elapsed();
+            source = Some(self.sources.hold(addr).await);
             let routes = peer.routes().len();
             let on_node = |n| peer.routes().iter().position(|r| r.node == Some(n));
             let first = (node.and_then(on_node))
                 .unwrap_or_else(|| peer.turn.fetch_add(1, Ordering::Relaxed) % routes);
             let mut crcs = Vec::new();
             let mut received = Vec::new();
+            let mut retried = Retried::default();
             for start in (0..len).step_by(part.max(1)) {
                 let in_part = part.min(len - start);
                 // Reserved before the server is asked for a byte of the part, and held until the
@@ -1520,7 +2108,9 @@ impl ChunkClient {
                             std::slice::from_raw_parts_mut((base + offset) as *mut u8, n)
                         };
                         let from = at + offset as u64;
-                        let got = (peer.stripe(route, uuid, &token, from, part, permit, crc)).await;
+                        let got = peer
+                            .stripe(route, uuid, &token, from, part, permit, crc, deadline)
+                            .await;
                         drop(shared);
                         got
                     }));
@@ -1531,9 +2121,17 @@ impl ChunkClient {
                         .expect("a stripe's task neither panics nor is aborted here");
                     let n = sizes[awaited];
                     awaited += 1;
-                    let (local, c) = got?;
+                    let Landed {
+                        local,
+                        crc: c,
+                        retries,
+                        wasted,
+                    } = got?;
                     crcs.push((n, c));
                     received.push((local, n as u64));
+                    retried.stripes += u64::from(retries > 0);
+                    retried.attempts += u64::from(retries);
+                    retried.bytes += wasted;
                 }
             }
             let crc = crc.then(|| {
@@ -1545,6 +2143,7 @@ impl ChunkClient {
                 armed: sum,
                 crc,
                 received,
+                retried,
             })
         };
         let out = tokio::select! {
@@ -1559,6 +2158,7 @@ impl ChunkClient {
         for task in tasks.drain(awaited..) {
             let _ = task.await;
         }
+        drop(source);
         let Ok(Shared(cell)) = Arc::try_unwrap(shared) else {
             unreachable!("every stripe's task has ended and dropped its hold on the destination")
         };
@@ -1576,12 +2176,25 @@ enum Arming {
 
 /// What a pull learned: how long it waited for its arm, the sum the arm was armed with, if it
 /// learned one, and the CRC-32C of the bytes as they landed, of a pull that took it.
+#[derive(Debug)]
 pub(crate) struct Pulled {
     pub(crate) waited: Duration,
     pub(crate) armed: Option<Sum>,
     pub(crate) crc: Option<u32>,
     /// The bytes of each stripe, by the local address of the stream that carried it.
     pub(crate) received: Vec<(IpAddr, u64)>,
+    /// The stripes of the pull that were asked for again.
+    pub(crate) retried: Retried,
+}
+
+/// The stripes of a pull that were asked for again after their stream failed: how many, how many
+/// times in all, and the bytes the failed attempts landed, which the stripe's last attempt then
+/// overwrote.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Retried {
+    pub stripes: u64,
+    pub attempts: u64,
+    pub bytes: u64,
 }
 
 /// A pull's destination, shared by the tasks of its stripes, each writing a disjoint range of it.
@@ -1745,6 +2358,12 @@ impl Backend for TcpBackend {
                                 by_addr.add(local, n);
                             }
                         }
+                        let Retried {
+                            stripes,
+                            attempts,
+                            bytes,
+                        } = pulled.retried;
+                        done.retried(stripes, attempts, bytes);
                         done.landed(len);
                         Ok::<(), PullError>(())
                     }
@@ -2163,6 +2782,18 @@ mod tests {
         assert!(got == bytes(n, 1));
     }
 
+    #[test]
+    fn a_client_pulls_from_4_servers_at_once_or_as_many_as_carry_32_streams() {
+        for (streams, most) in [(128, 4), (32, 4), (8, 4), (4, 8), (2, 16), (1, 32)] {
+            assert_eq!(sources_for(streams), most, "{streams} streams");
+            assert_eq!(
+                ChunkClient::new(streams).sources(),
+                most,
+                "{streams} streams"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn pulls_at_once_share_a_servers_streams() {
         let server = Arc::new(ChunkServer::start("127.0.0.1:0").await.unwrap());
@@ -2517,7 +3148,15 @@ mod tests {
                         }
                         let _ = down.write_all(&status).await;
                     }
-                    let mut buf = vec![0u8; cut_after];
+                    // The server's answer: its status, and of `OK` the stripe's bytes, cut short.
+                    let mut status = [0u8; 1];
+                    if up.read_exact(&mut status).await.is_err()
+                        || down.write_all(&status).await.is_err()
+                        || status[0] != OK
+                    {
+                        return;
+                    }
+                    let mut buf = vec![0u8; cut_after - 1];
                     if up.read_exact(&mut buf).await.is_err() {
                         return;
                     }
@@ -2561,7 +3200,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_link_cut_mid_chunk_fails_the_pull_before_its_deadline() {
         let server = ChunkServer::start("127.0.0.1:0").await.unwrap();
-        let n = 2 * MIN_STRIPE_BYTES;
+        // Stripes larger than the streams' buffers: the server counts a stripe sent once its send
+        // returns, and a stripe the buffers take whole would consume the arm whatever its client
+        // got.
+        let n = 2 * retry_tests::BIG;
         let link = fake_link(server.addr, 1 + 4096, false).await;
         let client = ChunkClient::new(2);
         let token = arm(&server, 2, lent(bytes(n, 2)), after(30.0));

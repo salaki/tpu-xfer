@@ -270,11 +270,7 @@ impl Peer {
         uuids: &[u64],
         senders: &mut [Option<oneshot::Sender<Ready>>],
     ) -> Result<(), PullError> {
-        let kept = self.idle_waits.lock().unwrap().pop();
-        let mut conn = match kept {
-            Some(c) => c,
-            None => self.open(self.bind, &self.addr).await?,
-        };
+        let (mut conn, pooled) = self.wait_stream().await?;
         let mut req = Vec::with_capacity(REQUEST_BYTES + 8 * uuids.len());
         req.extend_from_slice(&(uuids.len() as u64).to_le_bytes());
         req.extend_from_slice(token);
@@ -283,11 +279,22 @@ impl Peer {
         for u in uuids {
             req.extend_from_slice(&u.to_le_bytes());
         }
-        conn.write_all(&req).await?;
+        // A kept stream that fails before its first frame is one the server closed while it was
+        // idle, replaced once.
+        let mut head = [0u8; 5];
+        let mut first = send_and_read(&mut conn, &req, &mut head).await;
+        if pooled && first.is_err() {
+            conn = self.open(self.bind, &self.addr).await?;
+            first = send_and_read(&mut conn, &req, &mut head).await;
+        }
+        first?;
         let mut left = uuids.len();
+        let mut framed = true;
         while left > 0 {
-            let mut head = [0u8; 5];
-            conn.read_exact(&mut head).await?;
+            if !framed {
+                conn.read_exact(&mut head).await?;
+            }
+            framed = false;
             match head[0] {
                 OK => {}
                 REFUSED => return Err(PullError::Refused),
@@ -315,7 +322,7 @@ impl Peer {
             }
             left -= count;
         }
-        self.idle_waits.lock().unwrap().push(conn);
+        keep(&self.idle_waits, conn);
         Ok(())
     }
 }

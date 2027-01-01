@@ -141,7 +141,7 @@ pub async fn land<E>(
         let c = Instant::now();
         dst[at..end].copy_from_slice(&piece);
         let k = Instant::now();
-        crc = crc32c::crc32c_append(crc, &piece);
+        crc = crate::sums::crc32c_append(crc, &piece);
         times
             .copy_ns
             .fetch_add((k - c).as_nanos() as u64, Ordering::Relaxed);
@@ -347,7 +347,7 @@ async fn read(
         left.push(rs.len());
         lens.push(src.len());
         if rs.is_empty() {
-            done.summed(index, crc32c::crc32c(&[]));
+            done.summed(index, crate::sums::crc32c(&[]));
             done.landed(0);
         }
         for r in rs {
@@ -441,7 +441,7 @@ async fn write(
                     Bytes::from_owner(SpanLent(src.clone()))
                 })
                 .collect();
-            let crcs: Vec<u32> = data.iter().map(|d| crc32c::crc32c(d)).collect();
+            let crcs: Vec<u32> = data.iter().map(|d| crate::sums::crc32c(d)).collect();
             let object = object_of(&group[0].dst);
             match object
                 .objects

@@ -1,6 +1,6 @@
 [package]
 name = "tpu-xfer"
-version = "0.0.3"
+version = "0.1.0"
 edition = "2021"
 # The toolchain `rust-toolchain.toml` pins.
 rust-version = "1.99.1"
@@ -38,7 +38,7 @@ python = ["dep:pyo3", "gcs", "grpc"]
 async-trait = "0.1.92"
 base64 = { version = "0.22.1", optional = true }
 bytes = "1.12.1"
-crc32c = "=0.6.8"
+crc32c = "0.6.8"
 fastrand = { version = "2.5.0", optional = true }
 futures = "0.3.34"
 http = { version = "1.5.0", optional = true }

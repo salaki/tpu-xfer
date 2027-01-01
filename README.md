@@ -7,7 +7,7 @@
 [![CI](https://github.com/salaki/tpu-xfer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/salaki/tpu-xfer/actions/workflows/ci.yml)
 [![Python versions](https://img.shields.io/pypi/pyversions/tpu-xfer?cacheSeconds=3600)](https://pypi.org/project/tpu-xfer/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/salaki/tpu-xfer/blob/main/LICENSE)
-[![Status: pre-0.1](https://img.shields.io/badge/status-pre--0.1-orange)](https://github.com/salaki/tpu-xfer#known-limits)
+[![Status: 0.x](https://img.shields.io/badge/status-0.x-orange)](https://github.com/salaki/tpu-xfer#known-limits)
 
 **tpu-xfer moves large buffers (checkpoints, model weights, KV caches) between TPU HBM, host
 memory, local disk, GCS and other hosts, as checked, pipelined transfers inside your own process.**
@@ -67,7 +67,8 @@ Know before you adopt it:
   listed, with its numbers, under [Known limits](#known-limits).
 - **It moves bytes and does not schedule them:** there is no discovery or cluster service, and the
   caller carries metadata and grants between processes. It is not a collective-communication library.
-- **Pre-0.1:** the API may change, and agents of different wire versions refuse each other.
+- **Before 1.0, a minor version may change the API** (0.1 to 0.2, not 0.1.0 to 0.1.1), and agents
+  of different wire versions refuse each other.
 
 ## Contents
 
@@ -75,7 +76,8 @@ Know before you adopt it:
 - [Purpose](#purpose) and [Usage in brief](#usage-in-brief)
 - [Installation details](#installation-details): versions, what the HBM client relies on, building
   from source, crate features
-- [API](#api): Python `tpu_xfer`, Python `tpu_xfer_jax`, Rust crate `tpu_xfer`, usage rules
+- [API](#api): Python `tpu_xfer`, Python `tpu_xfer.dist`, Python `tpu_xfer_jax`, Rust crate `tpu_xfer`,
+  usage rules
 - [Features](#features) and [Supported pairs](#supported-pairs)
 - [Experimental backends](#experimental-backends)
 - [Performance](#performance), [Known limits](#known-limits) and [Backlogged features](#backlogged-features)
@@ -104,7 +106,7 @@ pip install tpu-xfer-jax             # the HBM client on a CPU host, for tests (
 ```toml
 # Cargo.toml
 [dependencies]
-tpu-xfer = { version = "0.0.3", features = ["gcs"] }
+tpu-xfer = { version = "0.1.0", features = ["gcs"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -261,6 +263,13 @@ The rules that break code when missed:
   carries traffic over them, and the streams are as slow again after about 2 s of idle. On v5p it
   raised a first pull from 11.3 to 18.6 GB/s and on v6e from 10.1 to 17.7; on v7x it made no difference beyond the noise
   ([Known limits](#known-limits)).
+- **Open a broadcast's links before its first large payload.** A relay reads from a source over
+  the streams that `load_remote` opens in the background, so the first chunk between two hosts
+  that have carried no traffic waits for them: on v5p it took 2.1–3.1 s, against 0.03–0.1 s
+  between the same hosts later, and the first round of a 3-hop chain of 16 GiB took 3.4–4.6 s,
+  against 1.3–1.6 s. Call `agent.connect(peer)` for each peer a node reads from before the
+  broadcast, or `agent.warm_up(peer)` right before it; whether `connect` alone removes the wait
+  has not been measured.
 - **A device region is a 1-D uint32 array of whole 4 KiB pages,** each addressable shard of it;
   `register_device` refuses anything else with `Invalid`. Reshape or bitcast the array on the
   device. A move into a device region replaces the region's array: read the bytes from
@@ -273,7 +282,7 @@ The rules that break code when missed:
   copies the slot, as `python/tests/test_tpu_xfer_jax.py` does.
 
 Where the rest is: [Quick start](#quick-start) for whole programs, which CI runs on CPU;
-[API](#api) for every class, function and Rust item; [Usage rules](#usage-rules-003) for memory
+[API](#api) for every class, function and Rust item; [Usage rules](#usage-rules-010) for memory
 lifetimes and overlapping descriptors; [Supported pairs](#supported-pairs) for what moves in one
 hop and what goes through a ring; [Known limits](#known-limits); and
 [docs.rs](https://docs.rs/tpu-xfer) for the crate's documentation.
@@ -286,7 +295,7 @@ The versions are pinned, and every dependency is a public release, from PyPI or 
 
 | What | Version | Pinned by |
 |---|---|---|
-| `tpu-xfer`, `tpu-xfer-jax` | 0.0.3 | `Cargo.toml` and each package's `pyproject.toml` |
+| `tpu-xfer`, `tpu-xfer-jax` | 0.1.0 | `Cargo.toml` and each package's `pyproject.toml` |
 | `jax`, `jaxlib` | 0.12.1, exactly | `packages/tpu-xfer-jax/pyproject.toml`, checked at import (`PINS`) |
 | `libtpu` | 0.0.53.1, exactly | the `tpu` extra of `tpu-xfer-jax`, checked at import where installed |
 | Python | 3.12, 3.13 | `requires-python`; the wheel is abi3 |
@@ -305,10 +314,12 @@ The HBM client relies on these behaviours of the pinned jax, jaxlib and libtpu. 
 through a public entry point, but none is documented as stable, so the client checks the pins at
 import, and a new release needs a TPU run before its pins move:
 - **The pinned memory a device moves is jax's own, allocated for that device.** The HBM backend
-  allocates each device's pools and rings as `pinned_host` arrays of that device (`jax.device_put`
-  to a sharding of `memory_kind="pinned_host"`), and the host reads and writes them at their
-  `jax.Array.unsafe_buffer_pointer()`. It maps no memory for DMA itself, and calls no jaxlib
-  binding.
+  allocates each device's pools and rings as `pinned_host` arrays of that device, each the output
+  of a `jax.jit` program of no input, `jax.lax.empty` to a sharding of
+  `memory_kind="pinned_host"` (`empty_pinned`), so that no host bytes are copied into it; on a
+  TPU, jax lowers `jax.lax.empty` to XLA's `AllocateBuffer`. The host reads and writes the arrays
+  at their `jax.Array.unsafe_buffer_pointer()`. The client maps no memory for DMA itself, and
+  calls no jaxlib binding.
 - **A slot of such an array is imported without a copy, on the device that allocated the array
   only.** `jax.dlpack.from_dlpack(..., copy=False)` imports host memory offered as DLPack's
   `kDLTPUHost` (20 in DLPack's `dlpack.h`) as a `pinned_host` array of the device named; jax
@@ -389,7 +400,7 @@ The package ships type stubs (`py.typed`; the extension's are `_native.pyi`).
 | Name | Kind | Description |
 |---|---|---|
 | `Agent(name, listen=None, max_posted=1024, threads_per_node=24, tcp_streams=None, memcpy_part_bytes=4 MiB, chunk_crc=True, nics=None, runtime_workers=None, ring_slots_per_device=2, tcp_window_bytes=None)` | class | One per process: registers memory, grants peers access to it, and plans requests. With `listen` (`ip:port`) it serves its grants and takes writes. `runtime_workers` sets the worker threads of the runtime the process's transfers run on, which the first agent starts (by default `network()["runtime_workers"]`). `ring_slots_per_device` sets the slots of the agent's rings per device a ring serves (each of the HBM backend's rings serves one device), at least the moves the HBM backend keeps in flight per device. `tcp_window_bytes` bounds the bytes the agent has pulled from one peer over tcp and not landed, over all its reads (at least 1 KiB; by default no bound): a pull asks the peer for the bytes of a part of itself only once the window has room, in the order the peer's arms are made, and a descriptor longer than the window is pulled in parts of at most the window, one after the other |
-| `Agent.name`, `Agent.stats()` | property, method | The agent's name; its age, TCP streams, bytes and rates per NIC, memcpy parts and CRC time |
+| `Agent.name`, `Agent.stats()` | property, method | The agent's name; its age, TCP streams, the most peers its tcp reads pull from at once (`tcp_sources`), bytes and rates per NIC, memcpy parts, CRC time and stripes asked for again (`tcp_retries`) |
 | `Agent.alloc_pinned(nbytes, piece_bytes=512 MiB, numa=None, device=None)` | method | Pinned host memory in pieces, bound to a NUMA node (by default, the TPUs' node) and faulted in there. Once an HBM backend is added, the memory for a `device` given (a jax device) is a `pinned_host` array that the backend allocates for that device (the region's `owner`), placed on the node and in huge pages as the agent's own memory is, as far as the kernel moves the pages jax faulted in: it moves to and from that device in one hop, and to and from other devices through a ring. Without a `device` it is the agent's own memory, which moves to and from devices through a ring |
 | `Agent.register_host(buffer)` | method | Registers a C-contiguous buffer of pageable memory in place; a read-only buffer is a source only |
 | `Agent.register_host_ptr(address, nbytes, owner, pinned=False, piece_bytes=None)` | method | Registers host memory that `owner` keeps alive, such as another library's pinned buffer. The HBM backend moves none of it directly: its moves to and from HBM run through a ring |
@@ -422,7 +433,7 @@ The package ships type stubs (`py.typed`; the extension's are `_native.pyi`).
 | `mismatches(report)` | function | The entries of a deferred request's `report["sums"]` whose descriptor landed with a sum other than its expected one |
 | `Posted.copies()`, `Posted.copies_watch()`, `Posted.fail_source(source, why)` | method | For a read of copies: per-descriptor progress, a watch of it, and failing a source at once |
 | `CopiesWatch.state()`, `CopiesWatch.changes()`, `CopiesWatch.changed(timeout_s=None)` | method | The state of a read of copies, what changed since the last `changes()` (built with the GIL held only for the change), and a wait for its next change |
-| `Notifications.try_recv()`, `Notifications.recv(timeout_s=None)` | method | The next `(peer, bytes)` that a peer sent with a request that landed |
+| `Notifications.try_recv()`, `Notifications.recv(timeout_s=None)` | method | The next `(peer, bytes, verified)` that a peer sent with a request that landed; of a write into a write grant, `verified` lists the indices of the grant's descriptors whose landed bytes matched their sums, else it is empty. Code that unpacked `peer, data = notifications.recv()` unpacks `peer, data, verified = notifications.recv()`, or `peer, data, *_ = ...` |
 | `GrpcServer(listen="127.0.0.1:0")` | class | Serves host regions as the values of keys, read-only, for peers to read as `grpc://host:port/key` objects: `address`, `publish(key, region, offset=0, nbytes=None)` (in place; returns the key's version, which is its generation; the caller writes none of those bytes until `withdraw` has returned for the key, or a later `publish` of it has and the reads of the earlier value have ended), `withdraw(key)` (waits for the reads of the key's value to end; whether it was served). Dropping the server stops it |
 | `DeviceBuffer(array)` | class | The owner of a device region: its single-device array, replaced by each landing |
 | `Batch`, `Span`, `RemoteSpan`, `Completion` | class | What a Python backend is given: a batch of `(src, dst)` moves (and `deferred`, whether the agent compares none of its sums), and the handle on which it reports bytes landed, sums and its end |
@@ -452,14 +463,38 @@ Exceptions all derive from `tpu_xfer.Error`:
 | `WireMismatch` | a peer runs another wire version of the library |
 | `Conflict`, `Unavailable`, `Denied` | segment stores: a put of other bytes under an existing key; a failure worth retrying; refused credentials |
 
+### Python: `tpu_xfer.dist`
+
+Broadcast, scatter and many-to-many, built from the agent's grants and reads. The module runs no
+thread, port or channel of its own: a broadcast's plan is a state machine whose orders and events
+are JSON the caller carries between processes (`examples/broadcast_tree.py` is the whole loop).
+A value that travels is a dataclass with `to_dict`/`from_dict` and `to_bytes`/`from_bytes`; an
+event, an order or a report is a dict whose `kind` names its variant, with durations in seconds
+and bytes as hex.
+
+| Name | Kind | Description |
+|---|---|---|
+| `Chunks(lens, content="")`, `Chunks.even(total, chunk_bytes=128 MiB, content="")` | class | The payload's chunk grid, the same on every node: the unit in which a broadcast is pipelined, checked and repaired. `content` is the caller's fingerprint of the payload |
+| `PeerSpec(id, meta=b"", place=[], have=[], leaf_only=False)` | class | A peer of a broadcast: its agent's `local_meta()`, where it is (coarse to fine, so that an edge stays inside the longest shared prefix), the chunks it already holds, and whether it is never given children |
+| `Tree.chain(n)`, `.star(n)`, `.fan_out(n, k)`, `.host_first(peers, k)`, `.grouped(peers, k)`, `.children(i)`, `.depth(i)`, `.height()` | class | Who each peer reads from at the start: a chain, a star, a heap-ordered tree of fan-out `k`, a tree that keeps edges inside a shared `place` prefix first, or one that enters each group of `place` (an engine of `["zone", "engine", "host"]`) by one edge. A tree is data: `Tree(parent)` takes any forest |
+| `Layout(chunks, peers, tree, fan_out)`, `.reads()`, `.add_peer(p, starved=())`, `.remove(id)` | class | The topology of a broadcast, with the placement of a late joiner, a replacement holder or a replacement root |
+| `relay(agent, params, dest)`, `relays(agent, id_prefix)` | function | Starts one peer's side of a broadcast over `dest`, one host descriptor per chunk in the process's own memory; lists a process's relays by broadcast id. A relay checks every chunk, so its agent must take the CRC-32C of bytes as they land (`chunk_crc`, on by default); a root of kind `held` holds every chunk, whatever its `have` says |
+| `RelayParams`, `RelayInfo` | class | What a plan tells a process to start a relay with; what `relays` reports of a relay: state, chunks held, sources and open edges |
+| `Relay.add_source(source, peer, grant)`, `.drop_source(source, why)`, `.open_edge(child)`, `.close_edge(child)`, `.land(chunk, crc32c=None)`, `.commit()`, `.fail(why)`, `.watch()`, `.wait()`, `.close()` | class | A relay reads from its sources, arms each chunk for its children once it has landed and been checked, and reports what happens as events. `land` and `commit` are of a root whose bytes the caller lands: `commit` is refused, naming the first chunk not landed, until every chunk has, and the last chunk is armed for children only then. `fail` ends a relay of any kind and revokes its edges. `drop_source` of a source that has failed already is not an error. The report's `bytes` are those landed from sources, its `egress` the bytes armed for each child, and its `phases` when bytes landed, held chunks were summed and chunks were armed for children, as seconds from the start with the CRC-32C seconds taken; the logger `tpu_xfer.dist` writes one such line for each relay at debug level, the first time its report is read |
+| `Broadcast(id, chunks, peers, tree, root, opts=None)`, `.start()`, `.on_event(peer, event)`, `.on_grant(holder, child, grant)`, `.add_peer(p)`, `.mark_suspect(peer)`, `.cancel(peer=None)`, `.report()`, `.snapshot()`, `Broadcast.resume(snapshot, survey)` | class | The coordinator's plan: events in, orders out, no I/O. `add_peer` brings in a late joiner, a replacement holder or a replacement root; a coordinator that died is replaced by `resume` from a snapshot and a survey of the nodes |
+| `BroadcastOpts(fan_out=2, repairs_per_holder=2, max_sources=4, stall=None, deadline=3600.0)` | class | How a broadcast repairs and times itself. `stall` (seconds) fails a source that has landed nothing for that long while another source is live, so it must be longer than a source takes to land its first chunk; a relay never fails its last live source for a stall. `deadline` closes each relay that long after it starts |
+| `scatter(agent, id, parts, timeout=600.0, uses=1, pending=False)`, `ScatterOffer` | function, class | One source offers a different descriptor list to each peer; with `pending`, a peer reads each descriptor only once `agent.landed` arms it |
+| `exchange(agent, id, me, n, concurrency)`, `Exchange.offer(to, descs, timeout=600.0, uses=1, pending=False)`, `.pull(source, peer, grant, into)`, `.run()`, `Exchange.schedule(n, me)` | function, class | Many-to-many: each node offers a part to every other and pulls its own, with at most `concurrency` reads in flight. A failed pair is reported, and the rest complete. Each pull has a deadline of 600 s from its post, whatever the life of its grant |
+
 ### Python: `tpu_xfer_jax`
 
 | Name | Kind | Description |
 |---|---|---|
 | `HbmBackend(thread_name=..., puts_in_flight=2, h2d_in_flight=2, import_pinned=import_pinned)` | class | The `hbm` backend: pinned host memory to and from HBM, as batched memory-kind `jax.device_put`s on a thread of its own; pass it to `Agent.add_backend` before allocating the agent's pools |
-| `HbmBackend.alloc_pinned(nbytes, node, device)` | method | The agent's backend protocol: the pinned memory of a device's pools and rings, a `pinned_host` array of that device (`device`, its jax `id`) that jax allocates, and its address |
+| `HbmBackend.alloc_pinned(nbytes, node, device)` | method | The agent's backend protocol: the pinned memory of a device's pools and rings, a `pinned_host` array of that device (`device`, its jax `id`) that `empty_pinned` allocates, and its address; its bytes are unspecified |
 | `HbmBackend.to_host(copies, done=None)`, `.call(fn)`, `.stop()`, `.close(timeout_s=30.0)` | method | Use outside an agent: queue device-to-host copies or a call on the backend's thread; stop it |
 | `HbmBackend.counters`, `.timings` | attribute | The backend thread's counters, `writes` (programs that wrote moves into a device region, moves grouped or joined into one counted once), `spans` (their `dynamic_update_slice`s) and `slot_copies` (the moves out of a device whose output was copied into its slot, not aliased to it) among them; the last batches' timings |
+| `empty_pinned(words, device)` | function | An uninitialized 1-D uint32 `pinned_host` array of a device's, made by a program of no input, with no host bytes copied into it |
 | `import_pinned(slot, device)` | function | A slot of host memory the device's DMA reaches, such as a `pinned_host` array of that device's, as a `pinned_host` jax array, with no copy |
 | `to_device(pinned, device)` | function | A `pinned_host` array put to a device's HBM |
 | `put_waves(puts, in_flight)` | function | `(array, sharding)` puts issued in waves of one per device, a few waves in flight |
@@ -483,7 +518,7 @@ Items at the crate root:
 | `Agent::local_meta`, `load_remote`, `connect` (async), `warm_up` (async) | methods | Metadata out, a `Peer` in, opening streams ahead of time, and bringing them up to speed (`warm_up(peer, bytes_per_stream, seconds)` gives the `tcp::Warmed` it carried) |
 | `Agent::expose`, `expose_pending`, `landed`, `landed_summed`, `land`, `land_summed`, `withdraw` (async), `revoke` | methods | Grants: whole, pending and armed per descriptor, taken back, ended |
 | `Agent::request(src, dst, ReqOpts)`, `notifications` | methods | Plan a `Req`; the notification queue |
-| `AgentConfig` | struct | `listen`, `max_posted`, `threads_per_node`, `memcpy_part_bytes`, `tcp_streams`, `nics`, `chunk_crc`, `tcp_window_bytes`; implements `Default` |
+| `AgentConfig` | struct | `listen`, `max_posted`, `threads_per_node`, `memcpy_part_bytes`, `tcp_streams` (by default from the host's NICs: 32 to 128 on a host with a TPU, and 2 to 4, a queue of the NIC, on a host with none), `nics`, `chunk_crc`, `tcp_window_bytes`; implements `Default` |
 | `Region`, `RegionId` | struct | A registered region (`id`, `len`, `kind`, `numa_node`, `desc`, `desc_strided`, `descs`, unsafe `lend`) and its id |
 | `Desc`, `DescList` | struct | `count` blocks of `len` bytes at `offset + i * stride` of a region, with an optional `Sum` on a plain one (`count` 1); `nbytes` and `blocks`. Descriptors in order, with `nbytes` and `nblocks` |
 | `HostKind`, `FileMode` | enum, struct | Pageable or pinned (with its DMA piece size); a file's direct-I/O and write flags |
@@ -498,7 +533,7 @@ Items at the crate root:
 | `SourceReport`, `Corrupt`, `CopiesState`, `CopiesWatch` | struct | Progress and results of a read of copies |
 | `copies_in_flight`, `copies_armed`, `COPIES_IN_FLIGHT`, `COPIES_IN_FLIGHT_BYTES` | fn, const | The in-flight bounds of a read of copies |
 | `Stats`, `NicStats`, `PartTimes` | struct | An agent's counters since it was made |
-| `Notif`, `Notifications` | struct | A peer's bytes sent with a landed request; the queue (`recv` async, `try_recv`) |
+| `Notif`, `Notifications` | struct | A peer's bytes sent with a landed request, and of a write into a write grant, the indices of the grant's descriptors whose landed bytes matched their sums (`verified`); the queue (`recv` async, `try_recv`) |
 | `Error` | enum | `Invalid`, `Busy`, `Revoked`, `Deadline`, `Cancelled`, `Integrity`, `Transform`, `Io`, `PeerFailed`, `Backend`, `Wire`; `kind()` gives a stable name |
 | `Priority` | enum | A transfer class for the chunk scheduler: `Foreground`, `Predicted`, `Weights`, `Background` |
 | `WIRE_VERSION` | const | The wire version between agents, 3. Agents of two versions refuse each other: an agent of 0.0.2, of wire version 2, neither reads from nor serves this one |
@@ -508,17 +543,17 @@ Public modules:
 | Module | Description |
 |---|---|
 | `backend` | The extension point: the `Backend` trait (`name`, `pairs`, `register`, `deregister`, `post`, `cancel`, and `address`, `lend` and `unlend` for lending to peers), `MemKind`, `Pair`, `RegionInfo`, `Span`, `Source`, `Move`, `Batch`, `BatchId`, `Progress`, `Completion`, and `NullBackend` |
-| `tcp` | The host-to-host chunk transport: `ChunkServer`, `ChunkClient`, the `tcp` backend `TcpBackend`, stream counts (`STREAMS`, `MAX_STREAMS`, `streams_for`), and the warm-up of streams (`Warmed`, `WARM_REQUEST_BYTES`) |
+| `tcp` | The host-to-host chunk transport: `ChunkServer`, `ChunkClient`, the `tcp` backend `TcpBackend`, stream counts (`STREAMS`, `MAX_STREAMS`, `streams_for`, `default_streams`), and the warm-up of streams (`Warmed`, `WARM_REQUEST_BYTES`) |
 | `object` (feature `gcs`) | Objects of GCS, local directories and gRPC key-value servers: `Objects`, `ObjectInfo`, `HttpOptions`, ranged reads (`ranges`, `land`, `RANGE_BYTES`, `MAX_REQUESTS`, `GRPC_MAX_REQUESTS`), throttling totals; `object::fake` with `fake-gcs`; `object::grpc` with `grpc`: `GrpcServer` (`bind`, `addr`, unsafe `publish`, `withdraw`), and `object::grpc::fake` with `fake-grpc` (`FakeKv`) |
 | `segments` | Stores of KV segments: the `KvSegmentStore` trait, `SegmentKey`, `SegmentPrefix`, `SegmentMeta`, `Stream`, `Survives`, `StoreCaps`, and the `local`, `fake` and `gcs` stores |
 | `pool` | `Pool`: page-aligned slots in one mapping, optionally on one NUMA node, cut in pieces for DMA |
 | `route` | A route cost model over routes of the caller's own type: `Route`, `Figures`, `RouteTable`, `RouteEstimate`, `RouteStats`, `estimate` |
 | `sched` | A per-host chunk scheduler: strict classes, deficit round-robin within a class, per-consumer caps (`SchedConfig`, `HostSched`, `Permit`, `Joined`) |
-| `sums` | Integrity sums: the device checksum computed on the host (`run_sum`, `Lanes`) and CRC-32C combination (`crc32c_concat`) |
+| `sums` | Integrity sums: the device checksum computed on the host (`run_sum`, `Lanes`), the CRC-32C the library takes (`crc32c`, `crc32c_append`) and CRC-32C combination (`crc32c_concat`) |
 | `transform` | The transform stage's extension point: the `Transform` trait (`apply(index, input, output)`), its `TransformError`, and `Zstd`, which decodes a zstd frame into a destination descriptor of exactly the decoded length |
 | `topology` | The host as sysfs gives it: `Topology`, NUMA `Node`s and their CPUs, TPU `Device`s, `Nic`s and `NicKind` |
 
-### Usage rules (0.0.3)
+### Usage rules (0.1.0)
 
 These hold in Python and in Rust:
 - **A request has one post in flight at a time.** A post while an earlier post of the same request
@@ -532,6 +567,31 @@ These hold in Python and in Rust:
   and the region's grants end, as `revoke` ends them. Memory registered by address
   (`register_host_ptr`, or the unsafe Rust `register_host`) is kept only through its `owner`: the
   region keeps the `owner` alive, and the `owner` must keep the memory valid.
+- **A write into a peer's grant is checked against the grant's sums, and is all or nothing.** The
+  agent that gave a write grant checks each landed descriptor that has a sum in the grant against
+  it (a CRC-32C only unless the agent was made with `chunk_crc=False`), as well as against the
+  writer's sums. One descriptor that lands with another sum fails the whole write with `Integrity`
+  and notifies nothing, however many descriptors landed before it; the bytes of its region are
+  undefined until a write lands, and the grant's use is given back, so the same grant takes the
+  next write. A notification of a write lists the descriptors that were checked (`Notif::verified`
+  in Rust).
+- **A stripe whose stream fails is asked for again.** A read over tcp that loses a stream, by a
+  reset or an end of stream before or in the middle of a stripe, asks the server for the stripe
+  again on a new stream, up to four attempts and while the request's deadline leaves time, once a
+  probe has found the stripe's arm live at the server; a server that has no such arm, or cannot be
+  reached, fails the read as before. A stream that the server closed while it was idle is replaced
+  without an attempt counted. A refused arm, a wire mismatch, a cancel and a deadline are not
+  retried. The request's report counts the retries (`retries`, `retried_stripes`,
+  `retried_bytes`), and the agent's stats do (`tcp_retries`).
+- **Idle streams are closed.** An agent closes a stream to a peer that has been idle for longer
+  than four times the gap at which it has used idle streams to that peer again (at least 10 s, at
+  most 5 min), and forgets a peer it holds no stream to; a server closes a client's stream that
+  has waited for a request for as long, by the gaps at which its clients have used theirs again.
+  A stream that is serving a request, or waiting for an arm, is never closed. The next request on
+  a stream closed so opens another, as it does for a stream the peer closed, and counts no retry. A
+  host with no TPU function, such as a node that serves host memory to many peers, takes by default
+  2 to 4 streams to each peer (a queue of its NIC) in place of the 32 to 128 that fill a link from
+  one peer, so that the streams it holds, and its peers hold to it, are a few for each peer.
 - **A strided descriptor names `count` blocks of `len` bytes at `offset + i * stride`.** Its blocks'
   bytes are its bytes, in order, and a request pairs the two sides by their bytes however each is
   cut, so strides, block lengths and plain descriptors may differ between the sides. A request
@@ -555,13 +615,23 @@ These hold in Python and in Rust:
 
 - **One agent per process, no daemon.** Register memory once. Plan a request once and post it any
   number of times. No allocation, mapping or connection happens per request.
+- **Broadcast to many hosts, scatter and many-to-many (`tpu_xfer.dist`).** A payload moves from one
+  holder to many peers over a chain or a tree, chunk by chunk, each node serving its children as
+  its own chunks land and are checked. A peer whose source fails reads the chunks it lacks from
+  other holders and keeps those it has; a late joiner, a replacement holder and a replacement root
+  enter through one call, `Broadcast.add_peer`; a restarted coordinator resumes from a snapshot.
+  `examples/broadcast_tree.py` runs it with one process per node, each side in at most 40 lines.
 - **Five memory kinds:** pageable host memory, pinned host memory, local files, objects (GCS, a gRPC
   key-value server or a local directory), and TPU HBM (through `tpu_xfer_jax`).
 - **Multi-hop routes.** A pair that no backend moves runs as two hops through a ring of pinned host
   memory, in chunks. The hops overlap, so a two-hop request takes about its slowest hop, but for
   the rings named in "Known limits": pageable → HBM, HBM → pageable and GCS → HBM.
-- **Cross-host TCP:** each chunk is striped over many streams to a peer (32 per NIC by default, up
-  to 128), and over both NICs on two-NIC hosts. A peer's HBM is read through the peer's own ring.
+- **Cross-host TCP:** each chunk is striped over many streams to a peer (by default 64 for each
+  200 Gb/s of physical link, 64 on v5p and 128 on 7x, from 32 up to 128; 2 to 4 on a host with no
+  TPU), and over both NICs on two-NIC hosts. A peer's HBM is read through the peer's own ring.
+  An agent pulls from 4 peers at once, or from as many as carry 32 streams where it has fewer than
+  8 streams a peer: a read striped across more peers pulls from each further peer as an earlier
+  peer's pulls end.
   A read of a pending grant into host memory pulls each descriptor as its arm is made, in
   whatever order the lender arms them, from one subscription on one stream: the streams it holds
   do not grow with its descriptors. A read through a ring (into HBM) and a read with a transform
@@ -889,8 +959,8 @@ window (see "Known limits"); the peer-HBM rows, which use the same descriptors, 
 Across the 16 hosts of the slice, each host working alone on its own devices, the library's
 pinned → HBM rate was 203–212 GB/s (median 212; 0.90–0.95x the raw loop on each host) and its
 HBM → pinned rate 166–183 GB/s (median 173). These runs show that the hosts do not slow each other
-when each works alone. No job measured a transfer between more than two hosts, so
-nothing here says how a rate scales with the number of hosts.
+when each works alone. None of these jobs measured a transfer between more than two hosts,
+so nothing here says how a rate scales with the number of hosts.
 
 ### Pairs on v6e
 
@@ -937,8 +1007,30 @@ and at 0.60–0.72x the same read into pinned memory in each of its three rounds
 v7x's (0.74x–1.01x); see "Known limits". Every cross-host row into memory or HBM ran at
 19.4–20.2 GB/s through the one NIC in the first job and at 18.1–18.9 in the second, 0.997–1.04x its plain-TCP baseline. On each of the two hosts,
 working alone on its own devices, the library's pinned → HBM rate was 102.5 and 102.7 GB/s (0.91x
-and 0.92x the raw loop) and its HBM → pinned rate 106.1 and 106.4. No job measured a transfer between
+and 0.92x the raw loop) and its HBM → pinned rate 106.1 and 106.4. None of these jobs measured a transfer between
 more than two hosts, so nothing here says how a rate scales with the number of hosts.
+
+### A gather into one v7x host
+
+A job on 1 January 2027 on two v7x slices of 16 hosts each read 16 GiB into the host memory of one
+host from the host memory of 3 or 31 others, a part from each, at the default 128 streams a peer.
+A second job that day, on one slice of 16 hosts, read the same 16 GiB from 7 others. Each read ran
+once untimed as a warm-up, then in timed rounds (3 in the first job, 4 in the second); the rates
+are the medians, with the bytes checked.
+
+| Gather | GB/s | Plain TCP into the host from 31 others |
+|---|---|---|
+| from 3 peers | 42.9 | 48.7 |
+| from 7 peers, 4 at once (the default) | 42.6 (rounds 41.4–43.6) | – |
+| from 31 peers, 4 at once (the default) | 42.9 (rounds 42.9, 8.2 and 44.1) | 48.7 |
+| from 31 peers, all 31 at once | 9.9 (rounds 9.8–10.1) | 48.7 |
+
+Pulling from all 31 at once, the reader retransmitted a median of 585 TCP segments a round,
+against 10 with 4 at once; the second job did not record retransmits. Some rounds ran at a third of
+the rate or less with every bound tried, including all peers at once: 8.2 GB/s from 31 peers 4 at
+once, 12–17 from 7 peers 3 or all 7 at once, and 5.5 in the untimed warm-up from 7 peers 2 at once.
+Why is not yet known. These are two jobs with one reader each: no job measured several hosts
+gathering at once, or a gather alongside other traffic.
 
 ### Features measured
 
@@ -982,6 +1074,15 @@ rows from a second such job (`GrpcServer` and the read of a single server also f
 
 ## Known limits
 
+- **`tpu_xfer.dist` moves a payload between engines of the same host count only, and `Exchange`
+  has no failover.** Engines with different host counts have different shard layouts, which is
+  resharding and stays with the caller. A failed pair of an `Exchange` is reported and not
+  retried, and a broadcast whose root fails ends `Failed` until the caller supplies another copy
+  with `Broadcast.add_peer`.
+- **A broadcast's plan knows a peer's chunks only as far as events and surveys tell it.** The
+  chunks it reports a peer holds (`report()["peers"][i]["held"]`) are those the peer started with,
+  all of them once it is complete, and what a survey of the nodes gave; between, a peer that has
+  landed some chunks may hold more than the plan says.
 - **Pageable → HBM and HBM → pageable run at rates that vary by host.** At 64 MiB chunks on the two
   v5p hosts measured, pageable → HBM ran at 64–83 GB/s, 0.57–0.74x of pinned → HBM's 111, below
   the release bar of 0.8x, and HBM → pageable at 52–66 GB/s. Each of these moves runs through a
@@ -1039,6 +1140,11 @@ rows from a second such job (`GrpcServer` and the read of a single server also f
   40.1–40.7 GB/s (1.5x the read with no window; the kernel's queues stayed under 150 MiB, so the window
   did not bind, and why it helps is not known). A read of a peer's HBM in 64 MiB descriptors ran at 46.9 GB/s, so the
   slow case is the peer's host memory, and the data does not say why.
+- **A gather from more than 4 peers into one host is measured for one reader only.** On v7x it ran
+  at 42.9 GB/s from 31 peers and 42.6 from 7 with the default of 4 peers at once, the medians of
+  the timed rounds of two jobs. Some rounds ran at a third of the rate or less, with every bound
+  tried including all peers at once, for a reason not yet known. Several hosts gathering at once,
+  as in an all-gather, were not measured with the bound.
 - **On a v6e host with one NIC, a read of 16 GiB of a peer's host memory in 64 MiB descriptors ran at
   19.4 GB/s in one job and at 13.1 in another.** The pair read in 64 MiB chunks ran at 19.4 GB/s
   (1.07x plain TCP, 18.1). The read of gate 4, with no window and with the kernel's TCP queues
@@ -1060,6 +1166,18 @@ rows from a second such job (`GrpcServer` and the read of a single server also f
   take the extra host copy of the device's ring, as pageable memory does. A request with any such
   move runs every move of it through rings. Allocate a pool per device with
   `alloc_pinned(..., device=d)` after `add_backend`, or copy into one.
+- **A host with no TPU takes 2 to 4 streams to each peer by default, and the first request after
+  its streams were closed idle opens new ones.** Reading one large payload from one peer over so
+  few streams was not measured against the 32 to 128 that a host with a TPU takes; give
+  `tcp_streams` where such a host should fill a link from one peer. New streams run slower for
+  their first second on v5p and v6e (see `warm_up`), so a request after a pause longer than the
+  idle limit pays that.
+- **A stripe that its server has handed to the kernel is counted sent, whether or not its reader
+  got it.** The server takes a stripe's bytes from its arm when its send returns, so a stripe that
+  fits the buffers of the two ends (a few MiB, which the 1 MiB stripes of a chunk cut over many
+  streams do) and whose stream then fails has gone from the arm, and its retry is refused: the
+  read fails as it did before retries. A stripe that does not fit them, such as a descriptor of tens of MiB over one
+  stream, is asked for again whole. A stripe that lands with the wrong sum is not asked for again.
 - **A deferred request is refused where the library fails over or the peer checks.** A read of
   copies fails a corrupt descriptor over to another copy, and a write into a peer's grant is checked
   by the peer, so neither takes `verify="deferred"`. A deferred request's sums are of the kind taken
@@ -1149,7 +1267,7 @@ rows from a second such job (`GrpcServer` and the read of a single server also f
   0.0.53.1.
 - **Linux x86_64 and CPython 3.12–3.13 only.**
 - **No compatibility across wire versions:** agents of different wire versions refuse each other.
-- **Unstable API:** it may change before 0.1.
+- **No stable API before 1.0:** a minor version (0.1 to 0.2) may change it.
 
 ## Backlogged features
 
@@ -1189,7 +1307,7 @@ author from `CITATION.cff`.
 @software{tpu_xfer,
   title   = {tpu-xfer: A Data-Movement Library for TPU Hosts},
   author  = {nicko},
-  version = {0.0.3},
+  version = {0.1.0},
   url     = {https://github.com/salaki/tpu-xfer},
   year    = {2026},
 }

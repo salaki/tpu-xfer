@@ -217,6 +217,27 @@ def test_a_read_of_a_peer_process_grant_lands_over_tcp_and_tells_the_peer(tmp_pa
             peer.wait()
 
 
+def test_a_notification_of_a_write_lists_the_descriptors_checked_against_the_grants_sums():
+    writer = xfer.Agent("writer", threads_per_node=2)
+    node = xfer.Agent("node", listen="127.0.0.1:0", threads_per_node=2)
+    chunk, n = 1 << 16, 4 << 16
+    want = _pattern(n, 5)
+    dest = np.zeros(n, np.uint8)
+    descs = descs_of(node.register_host(dest).descs(chunk_bytes=chunk))
+    # Only the odd chunks of the grant have a sum.
+    summed = [
+        d.with_sum(crc32c=c) if i % 2 else d
+        for i, (d, c) in enumerate(zip(descs, _crcs(want, chunk), strict=True))
+    ]
+    grant = node.expose(xfer.DescList(summed), deadline_s=60, write=True)
+    src = writer.register_host(want.copy()).descs(chunk_bytes=chunk)
+    to = xfer.Remote(writer.load_remote(node.local_meta()), grant)
+    writer.request(src, to, notify=b"w").post().wait(timeout_s=60)
+    assert node.notifications().recv(timeout_s=30) == ("writer", b"w", [1, 3])
+    assert node.notifications().try_recv() is None
+    assert np.array_equal(dest, want)
+
+
 def test_metadata_and_a_grant_of_another_wire_version_or_none_are_refused_naming_both():
     a = xfer.Agent("a", listen="127.0.0.1:0")
     b = xfer.Agent("b", listen="127.0.0.1:0")
@@ -249,8 +270,22 @@ def test_the_network_lists_every_interface_and_the_data_nics_among_them():
     assert lo and "127.0.0.1" in lo[0]["addrs"], net
     names = [i["name"] for i in net["interfaces"]]
     assert set(net["nics"]) <= set(names) and lo[0]["name"] not in net["nics"], net
-    assert 32 <= net["tcp_streams"] <= 128
+    # A host with no TPU function takes 2 to 4 streams a peer, one with one takes 32 to 128.
+    assert 2 <= net["tcp_streams"] <= 128
     assert xfer.Agent("a", tcp_streams=4).stats()["tcp_streams"] == 4
+
+
+def test_an_agent_pulls_from_4_peers_at_once_or_from_enough_to_carry_32_streams():
+    a = xfer.Agent("a", tcp_streams=4)
+    assert a.stats()["tcp_sources"] == 8
+    assert xfer.Agent("b", tcp_streams=128).stats()["tcp_sources"] == 4
+    # A count forced for a measurement, and the derived one again.
+    a._force_tcp_sources(2)
+    assert a.stats()["tcp_sources"] == 2
+    a._force_tcp_sources(None)
+    assert a.stats()["tcp_sources"] == 8
+    with pytest.raises(ValueError, match="one peer"):
+        a._force_tcp_sources(0)
 
 
 def test_workers_take_a_core_each_and_the_free_cpus_are_the_allowed_ones_of_no_worker():

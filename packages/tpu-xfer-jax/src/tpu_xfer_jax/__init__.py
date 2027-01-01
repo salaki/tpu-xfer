@@ -12,6 +12,7 @@ and the device checksum `tpu_xfer.checksum.v1`.
   (`HbmBackend.alloc_pinned`).
 - `import_pinned`: a slot of host memory the devices' DMA reaches as a pinned_host array, without
   a copy.
+- `empty_pinned`: an uninitialized pinned_host array of a device's, with no host bytes copied.
 - `put_waves`: puts issued in waves of one per device, a few waves in flight.
 - `device_numa`: each device's TPU PCI function and NUMA node, as far as the host tells them.
 - `checksum` and its kin: the device checksum of an array's bits, and its numpy twin.
@@ -136,6 +137,23 @@ def import_pinned(slot: np.ndarray, device) -> jax.Array:
     jaxlib imports in the default 1-D layout, `T(1024)` for uint32, which is row-major for whole
     4 KiB pages."""
     return jax.dlpack.from_dlpack(_TpuHost(slot, device), device=device, copy=False)
+
+
+@functools.cache
+def _empty(device):
+    """The program that makes an uninitialized 1-D uint32 pinned_host array of `device`'s, of as
+    many words as its static argument, from no input."""
+    pinned = SingleDeviceSharding(device, memory_kind="pinned_host")
+    return jax.jit(lambda words: jax.lax.empty((words,), jnp.uint32), static_argnums=0,
+                   out_shardings=pinned)  # fmt: skip
+
+
+def empty_pinned(words: int, device) -> jax.Array:
+    """An uninitialized 1-D uint32 pinned_host array of `words` words of `device`'s, made by a
+    program of no input, so that no host bytes are copied into it, as `jax.device_put` of a host
+    array copies every byte. Its bytes are whatever its memory held: on a TPU, jax lowers
+    `jax.lax.empty` to XLA's `AllocateBuffer`; on CPU, to zeros."""
+    return _empty(device)(words)
 
 
 def to_device(pinned: jax.Array, device) -> jax.Array:
@@ -538,16 +556,15 @@ class HbmBackend:
     def alloc_pinned(self, nbytes: int, node: int | None, device: int) -> tuple:
         """`nbytes` of pinned host memory that the DMA of the local device of id `device` reaches,
         for the agent's pools and rings: the address of the first whole page of a 1-D uint32
-        `pinned_host` array of that device's, one page longer, and the array, which keeps the
-        memory at that address until it is deleted. On a TPU, only that device imports a slot of
-        the array. The array has landed before this returns, so that none of the put's writes
-        follows the caller's. Its pages are wherever jax's allocator faults them in (on v5p, on
-        either node whatever the node of the thread that puts the array, mostly in base pages), so
-        the agent places them on `node` itself."""
+        `pinned_host` array of that device's (`empty_pinned`, which copies no host bytes), one
+        page longer, and the array, which keeps the memory at that address until it is deleted.
+        Its bytes are unspecified. On a TPU, only that device imports a slot of the array. The
+        array is ready before this returns, so that no write of the program that made it follows
+        the caller's. Its pages are wherever jax's allocator faults them in (on v5p, on either
+        node whatever the node of the calling thread), so the agent places them on `node` itself."""
         (on,) = [d for d in jax.local_devices() if d.id == device]
-        pinned = SingleDeviceSharding(on, memory_kind="pinned_host")
         words = (nbytes + _PAGE_BYTES) // 4
-        array = jax.device_put(np.empty(words, np.uint32), pinned).block_until_ready()
+        array = empty_pinned(words, on).block_until_ready()
         base = array.unsafe_buffer_pointer()
         return -(-base // _PAGE_BYTES) * _PAGE_BYTES, array
 

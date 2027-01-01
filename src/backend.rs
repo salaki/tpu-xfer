@@ -351,6 +351,11 @@ pub struct Batch {
 pub struct Progress {
     pub(crate) moves: AtomicUsize,
     pub(crate) bytes: AtomicU64,
+    /// The stripes of tcp pulls asked for again, the attempts made again, and the bytes the
+    /// failed attempts landed.
+    pub(crate) retried_stripes: AtomicU64,
+    pub(crate) retries: AtomicU64,
+    pub(crate) retried_bytes: AtomicU64,
     /// The CRC-32C a backend took of each move's bytes as it moved them, by move.
     pub(crate) crcs: Mutex<HashMap<usize, u32>>,
     /// The device checksum a backend took of each move's bytes where they landed in device
@@ -383,6 +388,18 @@ impl Completion {
     pub fn landed(&self, bytes: u64) {
         self.progress.moves.fetch_add(1, Ordering::Relaxed);
         self.progress.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Counts `stripes` of a move asked for again, `retries` times in all, whose failed attempts
+    /// landed `bytes` that later attempts overwrote.
+    pub fn retried(&self, stripes: u64, retries: u64, bytes: u64) {
+        self.progress
+            .retried_stripes
+            .fetch_add(stripes, Ordering::Relaxed);
+        self.progress.retries.fetch_add(retries, Ordering::Relaxed);
+        self.progress
+            .retried_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Reports the CRC-32C of move `index`'s bytes, taken as they moved: the engine checks the

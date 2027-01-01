@@ -146,6 +146,7 @@ fn peer_process() {
         let from = |bytes: &[u8]| Notif {
             peer: "parent".into(),
             bytes: bytes.to_vec(),
+            verified: Vec::new(),
         };
         assert_eq!(got, [from(b"read"), from(b"written")]);
     });

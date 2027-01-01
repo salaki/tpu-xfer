@@ -6,12 +6,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::{AbortHandle, BoxFuture};
 use futures::stream::{FuturesUnordered, StreamExt};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use super::{
@@ -23,6 +23,9 @@ use crate::backend::{Backend, MemKind, Move, Pair, Progress, Source, Span};
 use crate::sums::CrcTime;
 use crate::tcp::Watched;
 use crate::Error;
+
+/// What the reason of a source failed for a stall begins with ([`SourceReport::failed`]).
+pub(crate) const STALL: &str = "landed nothing in";
 
 /// The fewest descriptors a read of copies keeps in flight from one source (copy) at once, across
 /// its parts, whatever their bytes: the next one is asked for while the last one lands.
@@ -54,7 +57,7 @@ pub fn copies_armed(len: u64) -> usize {
 }
 
 /// What a read of copies ([`super::Side::Copies`]) has read from one of its sources.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SourceReport {
     /// The source's name: the peer's of its first part.
     pub peer: String,
@@ -72,7 +75,7 @@ pub struct SourceReport {
 /// else the one its source armed it with. Or, of a descriptor neither the destination nor the
 /// grants have a sum of, a source that armed it with `got` where the sum that won
 /// ([`CopiesState::armed_sums`]) is `expected`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Corrupt {
     pub source: String,
     pub desc: usize,
@@ -137,7 +140,9 @@ impl CopiesWatch {
 /// checked against and whether the destination holds it already; and its largest descriptor's
 /// bytes.
 pub(super) struct Copies {
-    sources: Vec<CopySource>,
+    sources: Vec<Arc<CopySource>>,
+    /// What a source added to a post must match.
+    shape: Shape,
     to: Vec<Span>,
     largest: u64,
     sums: Vec<Option<Sum>>,
@@ -149,6 +154,14 @@ pub(super) struct Copies {
     /// ([`crate::AgentConfig::chunk_crc`]).
     crc: bool,
 }
+
+/// Per descriptor of a copy, its length and the grants' sum.
+type Shape = Vec<(u64, Option<Sum>)>;
+
+/// The parts of a source as a post reads them, each of this process's with its grant's read
+/// taken (`None` of another's and of one that refuses it), and the refusals with their parts'
+/// indices.
+type Parts = (Vec<Option<Arc<Local>>>, Vec<(usize, Error)>);
 
 /// A source of a read of copies, a copy: its name, the first part's peer's; its parts; and per
 /// descriptor, the part that holds it and its index in that part's grant.
@@ -279,42 +292,11 @@ impl Inner {
         if sources.is_empty() {
             return Err(Error::Invalid("a read of copies from no source".into()));
         }
-        let mut planned: Vec<CopySource> = Vec::with_capacity(sources.len());
+        let mut planned: Vec<Arc<CopySource>> = Vec::with_capacity(sources.len());
         // Per descriptor of the first copy, its length and the grants' sum.
-        let mut first: Vec<(u64, Option<Sum>)> = Vec::new();
+        let mut first = Shape::new();
         for parts in &sources {
-            let Some((p0, _)) = parts.first() else {
-                return Err(Error::Invalid(
-                    "a read of copies from a copy of no parts".into(),
-                ));
-            };
-            let mut copy = CopySource {
-                peer: p0.name.clone(),
-                parts: Vec::with_capacity(parts.len()),
-                descs: Vec::new(),
-            };
-            let mut descs = Vec::new();
-            for (peer, g) in parts {
-                check_grant(peer, g, false)?;
-                let addr = if peer.process == process() {
-                    None
-                } else {
-                    let addr = (peer.data.clone())
-                        .ok_or_else(|| Error::Invalid(format!("{} serves no reads", peer.name)))?;
-                    Some(addr)
-                };
-                for (i, x) in g.descs.iter().enumerate() {
-                    copy.descs.push((copy.parts.len(), i));
-                    descs.push((x.len, x.sum));
-                }
-                let watched = addr.is_none() || peer.arm_watch;
-                copy.parts.push(CopyPart {
-                    peer: peer.clone(),
-                    grant: g.clone(),
-                    addr,
-                    watched,
-                });
-            }
+            let (copy, descs) = plan_copy(parts)?;
             match planned.first() {
                 None => first = descs,
                 Some(c0) if descs != first => {
@@ -326,7 +308,7 @@ impl Inner {
                 }
                 Some(_) => {}
             }
-            planned.push(copy);
+            planned.push(Arc::new(copy));
         }
         let to = self.resolve_writable(&d)?;
         let kind = kind_of(&to);
@@ -359,6 +341,7 @@ impl Inner {
         Ok(Copies {
             sources: planned,
             largest: first.iter().map(|&(len, _)| len).max().unwrap_or(0),
+            shape: first,
             to,
             sums,
             have,
@@ -370,42 +353,26 @@ impl Inner {
     }
 
     /// Runs a post of read of copies `c` until each descriptor it does not hold has landed and
-    /// checked, every source has failed, `deadline` or `cancel`, and tells `state` of each
-    /// change, failing each source `fails` names as it comes: the bytes it read. Every read has ended when this returns. Takes a read of the
-    /// grant of each part of this process first; a source one of whose grants refuses it fails.
+    /// checked, every source has failed, `deadline` or `cancel`, and tells `io`'s state of each
+    /// change, failing each source its caller fails and taking each it adds as they come: the
+    /// bytes it read. Every read has ended when this returns. Takes a read of the grant of each
+    /// part of this process first; a source one of whose grants refuses it fails.
     pub(super) async fn run_copies(
         &self,
         c: &Copies,
         deadline: Instant,
         progress: Arc<Progress>,
         cancel: &mut watch::Receiver<bool>,
-        state: watch::Sender<CopiesState>,
-        fails: Fails,
+        io: CopiesIo,
     ) -> Result<u64> {
         let pending: BTreeSet<usize> = (0..c.to.len()).filter(|&i| !c.have[i]).collect();
         let bytes = pending.iter().map(|&i| c.to[i].len()).sum();
         let mut local = Vec::with_capacity(c.sources.len());
         let mut refused = Vec::new();
         for (k, s) in c.sources.iter().enumerate() {
-            let mut parts = Vec::with_capacity(s.parts.len());
-            for (j, p) in s.parts.iter().enumerate() {
-                if p.addr.is_some() {
-                    parts.push(None);
-                    continue;
-                }
-                let claimed = local_agent(&p.peer).and_then(|agent| {
-                    let claimed = agent.claim_read(&p.grant)?;
-                    Ok(Arc::new(Local { agent, claimed }))
-                });
-                match claimed {
-                    Ok(l) => parts.push(Some(l)),
-                    Err(e) => {
-                        refused.push((k, j, e));
-                        parts.push(None);
-                    }
-                }
-            }
+            let (parts, errs) = self.claim_parts(s);
             local.push(parts);
+            refused.extend(errs.into_iter().map(|(j, e)| (k, j, e)));
         }
         let mut run = Run {
             agent: self,
@@ -413,19 +380,182 @@ impl Inner {
             deadline,
             left: pending.len(),
             pending,
+            sources: c.sources.clone(),
             srcs: c.sources.iter().map(|s| Live::new(s.parts.len())).collect(),
             local,
             events: FuturesUnordered::new(),
-            state,
+            state: io.state,
             progress,
             lost: None,
-            fails,
+            fails: io.fails,
+            added: io.added,
+            adds: io.adds,
         };
         for (k, j, e) in refused {
             run.fail(k, Some(j), e.to_string(), None);
         }
         run.run(cancel).await.map(|()| bytes)
     }
+
+    /// Takes a read of the grant of each part of `s` that is of this process: each part as the
+    /// post reads it, `None` of a part of another process and of one whose grant refuses it,
+    /// which is returned with its index.
+    fn claim_parts(&self, s: &CopySource) -> Parts {
+        let mut parts = Vec::with_capacity(s.parts.len());
+        let mut refused = Vec::new();
+        for (j, p) in s.parts.iter().enumerate() {
+            if p.addr.is_some() {
+                parts.push(None);
+                continue;
+            }
+            let claimed = local_agent(&p.peer).and_then(|agent| {
+                let claimed = agent.claim_read(&p.grant)?;
+                Ok(Arc::new(Local { agent, claimed }))
+            });
+            match claimed {
+                Ok(l) => parts.push(Some(l)),
+                Err(e) => {
+                    refused.push((j, e));
+                    parts.push(None);
+                }
+            }
+        }
+        (parts, refused)
+    }
+}
+
+/// A source of a read of copies as planned from `parts`, its peers' grants, and per descriptor
+/// its length and the grants' sum.
+fn plan_copy(parts: &[(Peer, Grant)]) -> Result<(CopySource, Shape)> {
+    let Some((p0, _)) = parts.first() else {
+        return Err(Error::Invalid(
+            "a read of copies from a copy of no parts".into(),
+        ));
+    };
+    let mut copy = CopySource {
+        peer: p0.name.clone(),
+        parts: Vec::with_capacity(parts.len()),
+        descs: Vec::new(),
+    };
+    let mut descs = Vec::new();
+    for (peer, g) in parts {
+        check_grant(peer, g, false)?;
+        let addr = if peer.process == process() {
+            None
+        } else {
+            let addr = (peer.data.clone())
+                .ok_or_else(|| Error::Invalid(format!("{} serves no reads", peer.name)))?;
+            Some(addr)
+        };
+        for (i, x) in g.descs.iter().enumerate() {
+            copy.descs.push((copy.parts.len(), i));
+            descs.push((x.len, x.sum));
+        }
+        let watched = addr.is_none() || peer.arm_watch;
+        copy.parts.push(CopyPart {
+            peer: peer.clone(),
+            grant: g.clone(),
+            addr,
+            watched,
+        });
+    }
+    Ok((copy, descs))
+}
+
+/// Where the callers of a post of a read of copies add sources to it as it runs
+/// ([`super::Posted::add_source`]).
+pub(super) struct Adds {
+    shape: Shape,
+    queue: mpsc::UnboundedSender<CopySource>,
+    gate: Mutex<Gate>,
+}
+
+/// The sources a post has been given, and whether it still takes more: the run closes it, under
+/// the lock, as it decides to end, so that a source is either added to a post that reads it or
+/// refused.
+struct Gate {
+    sources: usize,
+    open: bool,
+}
+
+/// The sources added to a post, in the order they were added, as its run takes them.
+type Added = mpsc::UnboundedReceiver<CopySource>;
+
+impl Adds {
+    fn new(c: &Copies) -> (Arc<Adds>, Added) {
+        let (queue, added) = mpsc::unbounded_channel();
+        let gate = Mutex::new(Gate {
+            sources: c.sources.len(),
+            open: true,
+        });
+        let adds = Adds {
+            shape: c.shape.clone(),
+            queue,
+            gate,
+        };
+        (Arc::new(adds), added)
+    }
+
+    /// The sources the post has, those it was given and those added since.
+    pub(super) fn sources(&self) -> usize {
+        self.gate.lock().unwrap().sources
+    }
+
+    pub(super) fn add(&self, copy: &[(Peer, Grant)]) -> Result<usize> {
+        let (copy, descs) = plan_copy(copy)?;
+        if descs != self.shape {
+            return Err(Error::Invalid(format!(
+                "{}'s grants are not a copy of the request's: their descriptors' count, lengths \
+                 or sums differ",
+                copy.peer
+            )));
+        }
+        let mut gate = self.gate.lock().unwrap();
+        if !gate.open {
+            return Err(Error::Invalid(
+                "a source is added to a read of copies that has ended".into(),
+            ));
+        }
+        self.queue
+            .send(copy)
+            .expect("a post's run holds the queue while its gate is open");
+        gate.sources += 1;
+        Ok(gate.sources - 1)
+    }
+}
+
+/// What a post of a read of copies shares with its caller as it runs: the state it tells, the
+/// sources the caller fails and adds.
+pub(super) struct CopiesIo {
+    state: watch::Sender<CopiesState>,
+    fails: Fails,
+    added: Added,
+    adds: Arc<Adds>,
+}
+
+impl Copies {
+    /// A post's [`CopiesIo`], and the ends of it its caller keeps: the state it watches, and
+    /// where it fails and adds sources.
+    pub(super) fn io(&self) -> (CopiesIo, CopiesCaller) {
+        let (tx, state) = watch::channel(self.state());
+        let (fail, fails) = mpsc::unbounded_channel();
+        let (adds, added) = Adds::new(self);
+        let io = CopiesIo {
+            state: tx,
+            fails,
+            added,
+            adds: adds.clone(),
+        };
+        (io, CopiesCaller { state, fail, adds })
+    }
+}
+
+/// A post's [`CopiesIo`] as its caller holds it.
+#[derive(Clone)]
+pub(super) struct CopiesCaller {
+    pub(super) state: watch::Receiver<CopiesState>,
+    pub(super) fail: mpsc::UnboundedSender<(usize, String)>,
+    pub(super) adds: Arc<Adds>,
 }
 
 /// A source of a post of a read of copies as it runs.
@@ -534,6 +664,9 @@ struct Run<'a> {
     /// not landed.
     pending: BTreeSet<usize>,
     left: usize,
+    /// The sources, those the request was planned with and those added since, as `srcs` and
+    /// `local` have them.
+    sources: Vec<Arc<CopySource>>,
     srcs: Vec<Live>,
     /// Per source, per part, the part as the post reads it, of a part of this process whose
     /// grant's read was taken.
@@ -546,10 +679,14 @@ struct Run<'a> {
     lost: Option<Error>,
     /// The sources the caller fails ([`super::Posted::fail_source`]), each with why.
     fails: Fails,
+    /// The sources the caller has added ([`super::Posted::add_source`]) that the run has not
+    /// taken yet, and the gate they come through.
+    added: Added,
+    adds: Arc<Adds>,
 }
 
 /// The sources a caller fails in a post of a read of copies, each with why, as it runs.
-pub(super) type Fails = tokio::sync::mpsc::UnboundedReceiver<(usize, String)>;
+pub(super) type Fails = mpsc::UnboundedReceiver<(usize, String)>;
 
 impl Run<'_> {
     async fn run(&mut self, cancel: &mut watch::Receiver<bool>) -> Result<()> {
@@ -558,7 +695,10 @@ impl Run<'_> {
         let mut stopped: Option<Error> = None;
         loop {
             if self.left == 0 {
-                return Ok(());
+                if self.ends() {
+                    return Ok(());
+                }
+                continue;
             }
             if stopped.is_none() && Instant::now() >= self.deadline {
                 stopped = Some(Error::Deadline);
@@ -570,11 +710,17 @@ impl Run<'_> {
                 self.wait_for_arms();
             }
             if self.srcs.iter().all(|s| s.in_flight.is_empty()) {
-                if let Some(e) = stopped {
-                    return Err(e);
+                if let Some(e) = &stopped {
+                    if self.ends() {
+                        return Err(e.clone());
+                    }
+                    continue;
                 }
                 if self.srcs.iter().all(|s| s.failed) {
-                    return Err(self.all_failed());
+                    if self.ends() {
+                        return Err(self.all_failed());
+                    }
+                    continue;
                 }
             }
             let stall_at = if stopped.is_none() {
@@ -600,9 +746,60 @@ impl Run<'_> {
                     stopped = Some(Error::Cancelled);
                     self.stop_all();
                 }
+                Some(copy) = self.added.recv(), if stopped.is_none() => {
+                    self.join(copy);
+                }
                 Some((src, why)) = self.fails.recv(), if stopped.is_none() => {
+                    // A source its caller fails may be one it has just added.
+                    self.join_added();
                     self.fail(src, None, why, None);
                 }
+            }
+        }
+    }
+
+    /// Takes `copy`, a source its caller added, into the run: it serves the descriptors still
+    /// pending from the next assignment on, with the others, and is read from where they are not
+    /// in flight.
+    fn join(&mut self, copy: CopySource) {
+        let copy = Arc::new(copy);
+        let k = self.sources.len();
+        let (parts, refused) = self.agent.claim_parts(&copy);
+        self.state.send_modify(|st| {
+            st.sources.push(SourceReport {
+                peer: copy.peer.clone(),
+                descs: 0,
+                bytes: 0,
+                failed: None,
+            })
+        });
+        self.srcs.push(Live::new(copy.parts.len()));
+        self.sources.push(copy);
+        self.local.push(parts);
+        for (j, e) in refused {
+            self.fail(k, Some(j), e.to_string(), None);
+        }
+    }
+
+    fn join_added(&mut self) {
+        while let Ok(copy) = self.added.try_recv() {
+            self.join(copy);
+        }
+    }
+
+    /// Whether the request ends now: not if a source was added meanwhile, which it takes in. If
+    /// it does, it takes no more sources: later ones are refused.
+    fn ends(&mut self) -> bool {
+        let mut gate = self.adds.gate.lock().unwrap();
+        match self.added.try_recv() {
+            Ok(copy) => {
+                drop(gate);
+                self.join(copy);
+                false
+            }
+            Err(_) => {
+                gate.open = false;
+                true
             }
         }
     }
@@ -618,7 +815,7 @@ impl Run<'_> {
     /// part that is watched, whose arms of any of them it learns; else those ahead.
     fn front(&self) -> usize {
         let watched =
-            |(k, s): (usize, &Live)| !s.failed && self.c.sources[k].parts.iter().any(|p| p.watched);
+            |(k, s): (usize, &Live)| !s.failed && self.sources[k].parts.iter().any(|p| p.watched);
         if self.srcs.iter().enumerate().any(watched) {
             usize::MAX
         } else {
@@ -659,7 +856,7 @@ impl Run<'_> {
             match best {
                 Some((k, _)) => {
                     taken.push(desc);
-                    let part = self.c.sources[k].descs[desc].0;
+                    let part = self.sources[k].descs[desc].0;
                     let now = Instant::now();
                     let s = &mut self.srcs[k];
                     if s.in_flight.is_empty() {
@@ -673,7 +870,17 @@ impl Run<'_> {
                     s.sent.insert(desc, now);
                     let stop = s.stop.subscribe();
                     let local = self.local[k][part].clone();
-                    let reading = read(self.agent, self.c, local, k, desc, self.deadline, stop);
+                    let copy = self.sources[k].clone();
+                    let reading = read(
+                        self.agent,
+                        self.c,
+                        copy,
+                        local,
+                        k,
+                        desc,
+                        self.deadline,
+                        stop,
+                    );
                     self.events.push(reading);
                 }
                 None if held => break,
@@ -692,12 +899,12 @@ impl Run<'_> {
         let ahead: Vec<usize> = self.pending.iter().copied().take(self.ahead()).collect();
         let in_flight = self.srcs.iter().flat_map(|s| s.in_flight.iter().copied());
         let unlanded: BTreeSet<usize> = self.pending.iter().copied().chain(in_flight).collect();
-        let (agent, c, local) = (self.agent, self.c, &self.local);
+        let (agent, local) = (self.agent, &self.local);
         for (k, s) in self.srcs.iter_mut().enumerate() {
             if s.failed {
                 continue;
             }
-            let src = &c.sources[k];
+            let src = self.sources[k].clone();
             for (part, p) in src.parts.iter().enumerate() {
                 if !p.watched || s.watches[part].is_some() {
                     continue;
@@ -710,7 +917,9 @@ impl Run<'_> {
                 }
                 let idx: Vec<usize> = descs.iter().map(|&d| src.descs[d].1).collect();
                 let l = local[k][part].clone();
+                let owned = src.clone();
                 let watched = async move {
+                    let p = &owned.parts[part];
                     let rows = match (&p.addr, l) {
                         (Some(addr), _) => {
                             let uuid = |&i: &usize| p.grant.descs[i].uuid;
@@ -753,13 +962,18 @@ impl Run<'_> {
                 let (part, i) = src.descs[desc];
                 let p = &src.parts[part];
                 // A part not watched is another process's, its peer's server one of no watches.
-                let Some(addr) = p.addr.as_ref().filter(|_| !p.watched) else {
+                if p.addr.is_none() || p.watched {
                     continue;
+                }
+                let owned = src.clone();
+                let armed = async move {
+                    let p = &owned.parts[part];
+                    let addr = p.addr.as_deref().expect("a part of another process");
+                    let armed = agent
+                        .client
+                        .armed_sum(addr, p.grant.descs[i].uuid, p.grant.token);
+                    armed.await.map_err(Error::from)
                 };
-                let armed = agent
-                    .client
-                    .armed_sum(addr, p.grant.descs[i].uuid, p.grant.token);
-                let armed = async move { armed.await.map_err(Error::from) };
                 let (wait, handle) = futures::future::abortable(armed);
                 s.waits.insert(desc, handle);
                 self.events.push(Box::pin(async move {
@@ -808,7 +1022,7 @@ impl Run<'_> {
                         s.armed.insert(desc, sum);
                     }
                     Err(e) => {
-                        let part = self.c.sources[src].descs[desc].0;
+                        let part = self.sources[src].descs[desc].0;
                         self.fail(src, Some(part), e.to_string(), None);
                     }
                 }
@@ -822,8 +1036,7 @@ impl Run<'_> {
             } => {
                 let len = self.c.to[desc].len();
                 let now = Instant::now();
-                let c = self.c;
-                let copy = &c.sources[src];
+                let copy = self.sources[src].clone();
                 let part = copy.descs[desc].0;
                 let s = &mut self.srcs[src];
                 s.in_flight.retain(|&d| d != desc);
@@ -927,7 +1140,7 @@ impl Run<'_> {
             .1;
         let lost: Vec<(usize, Sum)> = seen.into_iter().filter(|&(_, x)| x != won).collect();
         for &(j, got) in &lost {
-            let copy = &self.c.sources[j];
+            let copy = self.sources[j].clone();
             let part = copy.descs[desc].0;
             let source = copy.parts[part].peer.name.clone();
             self.state.send_modify(|st| {
@@ -958,8 +1171,7 @@ impl Run<'_> {
         if s.failed {
             return;
         }
-        let c = self.c;
-        let copy = &c.sources[src];
+        let copy = self.sources[src].clone();
         let reason = match part {
             Some(part) if copy.parts.len() > 1 => {
                 format!("{}: {reason}", copy.parts[part].peer.name)
@@ -994,7 +1206,7 @@ impl Run<'_> {
         let (now, sources) = (Instant::now(), self.srcs.len());
         let mut stalled = Vec::new();
         for (k, s) in self.srcs.iter().enumerate().filter(|(_, s)| !s.failed) {
-            let descs = &self.c.sources[k].descs;
+            let descs = &self.sources[k].descs;
             let bound = s.stall_bound(stall, sources, live);
             let late = |&&d: &&usize| s.part_since[descs[d].0].is_some_and(|t| now >= t + bound);
             if let Some(&desc) = s.in_flight.iter().find(late) {
@@ -1009,7 +1221,7 @@ impl Run<'_> {
             stalled.remove(kept);
         }
         for (k, part, bound) in stalled {
-            self.fail(k, Some(part), format!("landed nothing in {bound:?}"), None);
+            self.fail(k, Some(part), format!("{STALL} {bound:?}"), None);
         }
     }
 
@@ -1062,21 +1274,23 @@ impl Run<'_> {
     }
 }
 
-/// A read of descriptor `desc` of `c` whole from the part of source `src` that holds it, checked
-/// against its sum, until `deadline` or `stop`: over tcp, or of a part of this process, `local`,
+/// A read of descriptor `desc` of `c` whole from the part of source `src`, `copy`, that holds it,
+/// checked against its sum, until `deadline` or `stop`: over tcp, or of a part of this process, `local`,
 /// a copy in process.
+#[allow(clippy::too_many_arguments)]
 fn read<'a>(
     agent: &'a Inner,
     c: &'a Copies,
+    copy: Arc<CopySource>,
     local: Option<Arc<Local>>,
     src: usize,
     desc: usize,
     deadline: Instant,
     mut stop: watch::Receiver<bool>,
 ) -> BoxFuture<'a, Option<Event>> {
-    let (part, i) = c.sources[src].descs[desc];
-    let p = &c.sources[src].parts[part];
+    let (part, i) = copy.descs[desc];
     Box::pin(async move {
+        let p = &copy.parts[part];
         let (got, sum, crc) = match (&p.addr, local) {
             (Some(addr), _) => {
                 let from = Source::Remote {
@@ -1178,14 +1392,19 @@ async fn read_local(
 /// else on a blocking thread, so that a long sum holds no thread of the runtime. Its time is
 /// added to `time`.
 async fn landed_crc(span: &Span, time: &Arc<CrcTime>) -> u32 {
-    // SAFETY: the move has ended, and the destination is the request's alone.
-    let crc = |s: &Span, t: &CrcTime| t.timed(|| crc32c::crc32c(unsafe { s.bytes() }));
     if span.len() <= crate::memcpy::PART_BYTES {
-        return crc(span, time);
+        return crc_of(span, time);
     }
     let (span, time) = (span.clone(), time.clone());
-    let summed = tokio::task::spawn_blocking(move || crc(&span, &time));
+    let summed = tokio::task::spawn_blocking(move || crc_of(&span, &time));
     summed.await.expect("a CRC's thread does not panic")
+}
+
+/// The CRC-32C of `span`, host memory that nothing writes meanwhile, on this thread. Its time is
+/// added to `time`.
+pub(super) fn crc_of(span: &Span, time: &CrcTime) -> u32 {
+    // SAFETY: the caller's: nothing writes the span while its bytes are summed.
+    time.timed(|| crate::sums::crc32c(unsafe { span.bytes() }))
 }
 
 /// The move of descriptor `desc` of `c` whole from `from` by `backend`, checked against its sum:
@@ -1216,5 +1435,24 @@ fn checked(
             .collect(),
         verify: c.verify,
         arm_checks: Vec::new(),
+    }
+}
+
+impl super::Posted {
+    /// Of a read of copies that has a live source: adds `copy`, a source as [`super::Side::Copies`]
+    /// takes it (a list of parts, whose descriptors in order are the copies' list, of the same
+    /// count, lengths and sums as the request's), to the running read, and returns its index in
+    /// the request's order. The new source serves the descriptors still pending at once, sharing
+    /// them with the others as each serves; a descriptor in flight is not read again, so no
+    /// window is read twice. `Invalid` for another request, for one that has ended (including
+    /// one whose last source failed: it is posted again with [`ReqOpts::have`]), or a copy
+    /// whose descriptors are not the request's.
+    pub fn add_source(&self, copy: Vec<(Peer, Grant)>) -> Result<usize> {
+        let Some(read) = &self.copies else {
+            return Err(Error::Invalid(
+                "a source is added to a read of copies".into(),
+            ));
+        };
+        read.adds.add(&copy)
     }
 }

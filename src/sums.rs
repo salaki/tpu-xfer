@@ -120,6 +120,65 @@ fn concat_counted(parts: impl IntoIterator<Item = (usize, u32)>) -> (u32, u64) {
     (crc, mults)
 }
 
+/// The CRC-32C of `bytes`.
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    crc32c_append(0, bytes)
+}
+
+/// The CRC-32C of the bytes whose CRC-32C is `crc` followed by `bytes`.
+pub fn crc32c_append(crc: u32, bytes: &[u8]) -> u32 {
+    // SAFETY: `CRC` runs only on a CPU with the features it was compiled for.
+    unsafe { CRC(crc, bytes) }
+}
+
+type Crc = unsafe fn(u32, &[u8]) -> u32;
+
+/// The fastest CRC-32C this CPU runs, chosen once. The `crc32c` crate's x86_64 kernel calls the
+/// CRC instruction through a function it cannot inline, one call a word.
+static CRC: LazyLock<Crc> = LazyLock::new(|| {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("sse4.2") {
+            return x86::crc32c_sse42;
+        }
+    }
+    crc32c::crc32c_append
+});
+
+/// The bytes of each of the three runs [`x86::crc32c_sse42`] sums at once: long ones, then short
+/// ones for what is left.
+#[cfg(target_arch = "x86_64")]
+const RUN_LONG: usize = 8192;
+#[cfg(target_arch = "x86_64")]
+const RUN_SHORT: usize = 256;
+
+/// Multiplication by x^(8 `len`) modulo CRC-32C's polynomial, which moves a CRC-32C register past
+/// `len` zero bytes, by table: one entry per byte of the register.
+#[cfg(target_arch = "x86_64")]
+struct Shift([[u32; 256]; 4]);
+
+#[cfg(target_arch = "x86_64")]
+impl Shift {
+    fn new(len: usize) -> Shift {
+        let op = shift_of(len).0;
+        let mut t = [[0u32; 256]; 4];
+        for (j, row) in t.iter_mut().enumerate() {
+            for (b, e) in row.iter_mut().enumerate() {
+                *e = mul_mod(op, (b as u32) << (8 * j));
+            }
+        }
+        Shift(t)
+    }
+
+    fn apply(&self, r: u32) -> u32 {
+        (0..4).fold(0, |p, j| p ^ self.0[j][(r >> (8 * j)) as u8 as usize])
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+static SHIFTS: LazyLock<[Shift; 2]> =
+    LazyLock::new(|| [Shift::new(RUN_LONG), Shift::new(RUN_SHORT)]);
+
 /// The time spent taking CRC-32Cs, summed over the threads that took them.
 #[derive(Default)]
 pub(crate) struct CrcTime(AtomicU64);
@@ -296,6 +355,45 @@ mod x86 {
         let sum = |l: &[u32; N], t: u32| l.iter().fold(t, |s, &x| s.wrapping_add(x));
         [sum(&lanes[0], tail[0]), sum(&lanes[1], tail[1])]
     }
+
+    /// [`super::crc32c_append`] with the CRC instruction, over three runs of 8-byte words at
+    /// once: the instruction takes three cycles and issues one a cycle, so one register alone
+    /// would wait on itself. The registers of a round's three runs join by [`super::Shift`],
+    /// since a register moved past a run's bytes as zeros is the register of the run summed from
+    /// it, less the run's own from zero.
+    ///
+    /// # Safety
+    /// The CPU has SSE4.2.
+    #[target_feature(enable = "sse4.2")]
+    pub(super) unsafe fn crc32c_sse42(crc: u32, bytes: &[u8]) -> u32 {
+        let (mut rest, tail) = bytes.as_chunks::<8>();
+        let mut r = u64::from(!crc);
+        for (run, shift) in [super::RUN_LONG, super::RUN_SHORT]
+            .iter()
+            .zip(&*super::SHIFTS)
+        {
+            let n = run / 8;
+            let mut rounds = rest.chunks_exact(3 * n);
+            for round in &mut rounds {
+                let (a, bc) = round.split_at(n);
+                let (b, c) = bc.split_at(n);
+                let (mut rb, mut rc) = (0u64, 0u64);
+                for ((wa, wb), wc) in a.iter().zip(b).zip(c) {
+                    r = _mm_crc32_u64(r, u64::from_le_bytes(*wa));
+                    rb = _mm_crc32_u64(rb, u64::from_le_bytes(*wb));
+                    rc = _mm_crc32_u64(rc, u64::from_le_bytes(*wc));
+                }
+                let ab = shift.apply(r as u32) ^ rb as u32;
+                r = u64::from(shift.apply(ab) ^ rc as u32);
+            }
+            rest = rounds.remainder();
+        }
+        for w in rest {
+            r = _mm_crc32_u64(r, u64::from_le_bytes(*w));
+        }
+        let r = tail.iter().fold(r as u32, |r, &b| _mm_crc32_u8(r, b));
+        !r
+    }
 }
 
 /// A device checksum summed by several writers at once.
@@ -387,6 +485,27 @@ mod tests {
             .wrapping_add(6u32.wrapping_mul(AXIS[1]));
         let want = run_sum_scalar(&buf[..4096], 2, p, AXIS[1]);
         assert_eq!(run_sum(&buf[..4096], 2, &first), want);
+    }
+
+    #[test]
+    fn crc32c_is_the_crc32c_crates_at_any_length_alignment_and_start() {
+        let mut rng = fastrand::Rng::with_seed(51);
+        let data: Vec<u8> = (0..(1 << 17) + 64).map(|_| rng.u8(..)).collect();
+        // Every length about the ends of the three-run rounds (3 x 256 and 3 x 8192 bytes) and
+        // of their multiples, then random ones.
+        let edges = [0, 768, 1536, 24576, 49152, 49152 + 768];
+        let mut lens: Vec<usize> = (edges.iter())
+            .flat_map(|&e: &usize| e.saturating_sub(9)..e + 10)
+            .collect();
+        lens.extend((0..3000).map(|k| rng.usize(..[64, 4096, 1 << 17][k % 3])));
+        for len in lens {
+            let (at, crc) = (rng.usize(..64), rng.u32(..));
+            let bytes = &data[at..at + len];
+            let want = crc32c::crc32c_append(crc, bytes);
+            assert_eq!(crc32c_append(crc, bytes), want, "{len} bytes at {at}");
+        }
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c(&[]), 0);
     }
 
     #[test]

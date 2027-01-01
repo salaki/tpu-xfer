@@ -57,7 +57,7 @@ impl From<ObjectError> for KvStoreError {
 
 /// The shard of a segment of `engine`'s `host` numbered `seq`.
 fn shard(engine: &str, host: u32, seq: u64) -> u8 {
-    crc32c::crc32c(format!("{engine}/{host}/{seq}").as_bytes()) as u8
+    crate::sums::crc32c(format!("{engine}/{host}/{seq}").as_bytes()) as u8
 }
 
 /// The object of segment `key`.
@@ -118,7 +118,7 @@ impl GcsSegments {
             return Ok(false);
         }
         if let Some(crc) = info.crc32c {
-            let ours = data.iter().fold(0, |c, d| crc32c::crc32c_append(c, d));
+            let ours = data.iter().fold(0, |c, d| crate::sums::crc32c_append(c, d));
             return Ok(crc == ours);
         }
         // A local directory's objects carry no CRC-32C: compare the bytes.
@@ -149,7 +149,7 @@ impl KvSegmentStore for GcsSegments {
         let got = self.objects.get_with_info(&object_of(key)).await?;
         let (bytes, info) = got.ok_or_else(|| KvStoreError::NotFound(key.to_string()))?;
         if let Some(expected) = info.crc32c {
-            let got = crc32c::crc32c(&bytes);
+            let got = crate::sums::crc32c(&bytes);
             if got != expected {
                 return Err(KvStoreError::Integrity {
                     key: key.to_string(),

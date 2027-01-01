@@ -1,6 +1,6 @@
 # tpu-xfer
 
-> tpu-xfer moves large buffers (checkpoints, model weights, KV caches) between TPU HBM, host memory, local disk, GCS, gRPC key-value servers and the memory of peer hosts, as checked, pipelined transfers inside the caller's process, with no daemon. It has a Rust crate (`tpu-xfer`, lib `tpu_xfer`), a Python package (`tpu-xfer`, import `tpu_xfer`, an abi3 wheel that imports no jax) and an HBM client (`tpu-xfer-jax`, import `tpu_xfer_jax`, pure Python over JAX). Pre-0.1: the API may change.
+> tpu-xfer moves large buffers (checkpoints, model weights, KV caches) between TPU HBM, host memory, local disk, GCS, gRPC key-value servers and the memory of peer hosts, as checked, pipelined transfers inside the caller's process, with no daemon. It has a Rust crate (`tpu-xfer`, lib `tpu_xfer`), a Python package (`tpu-xfer`, import `tpu_xfer`, an abi3 wheel that imports no jax) and an HBM client (`tpu-xfer-jax`, import `tpu_xfer_jax`, pure Python over JAX). Before 1.0, a minor version may change the API.
 
 How it works, in short: an `Agent` per process registers memory regions, which gives descriptor lists. A request names a source and a destination, and the library picks the backend for that pair; pairs that no single backend moves run in chunks through a ring of pinned host memory. Peers read or write a descriptor list through a grant that the caller carries between processes as bytes. Every descriptor is checked by CRC-32C (device checksum for HBM) as it lands. The model follows NIXL's: agent, registration, descriptor lists, metadata, grants, requests and notifications.
 
@@ -18,7 +18,7 @@ Constraints that decide whether it fits: Linux x86_64 and CPython 3.12 or 3.13 o
 - [Python `tpu_xfer`](https://github.com/salaki/tpu-xfer/blob/main/README.md#python-tpu_xfer): every class, function and exception, with its arguments.
 - [Python `tpu_xfer_jax`](https://github.com/salaki/tpu-xfer/blob/main/README.md#python-tpu_xfer_jax): the HBM backend and the device checksum.
 - [Rust crate `tpu_xfer`](https://github.com/salaki/tpu-xfer/blob/main/README.md#rust-crate-tpu_xfer): the crate's items and modules.
-- [Usage rules](https://github.com/salaki/tpu-xfer/blob/main/README.md#usage-rules-003): memory lifetimes, strided descriptors, merging adjacent descriptors of KV-sized moves, and overlapping descriptors.
+- [Usage rules](https://github.com/salaki/tpu-xfer/blob/main/README.md#usage-rules-010): memory lifetimes, strided descriptors, merging adjacent descriptors of KV-sized moves, and overlapping descriptors.
 - [Python type stubs](https://github.com/salaki/tpu-xfer/blob/main/python/tpu_xfer/_native.pyi): the signatures of the compiled extension, shipped with the wheel.
 - [docs.rs](https://docs.rs/tpu-xfer): the crate's rustdoc.
 - [Rust quick start](https://github.com/salaki/tpu-xfer/blob/main/examples/quick_start.rs) and [more examples](https://github.com/salaki/tpu-xfer/tree/main/examples).

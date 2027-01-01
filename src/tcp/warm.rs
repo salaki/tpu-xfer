@@ -77,12 +77,18 @@ impl Peer {
         _permit: OwnedSemaphorePermit,
     ) -> Result<u64, PullError> {
         let route = &self.routes()[route];
-        let mut conn = self.stripe_stream(route).await?;
+        let (mut conn, pooled) = self.stripe_stream(route).await?;
         let mut piece = vec![0u8; WARM_PIECE_BYTES];
         let mut taken = 0;
         while taken < bytes {
             let n = (bytes - taken).min(WARM_REQUEST_BYTES);
-            ask(&mut conn, WARM_UUID, warm, WARM_ASK, n).await?;
+            let mut asked = ask(&mut conn, WARM_UUID, warm, WARM_ASK, n).await;
+            // A kept stream that fails at the first request is one the server closed while idle.
+            if pooled && taken == 0 && matches!(asked, Err(PullError::Io(_))) {
+                conn = self.open(route.from, &route.to).await?;
+                asked = ask(&mut conn, WARM_UUID, warm, WARM_ASK, n).await;
+            }
+            asked?;
             let mut left = n as usize;
             while left > 0 {
                 let k = left.min(piece.len());
@@ -94,7 +100,7 @@ impl Peer {
                 break;
             }
         }
-        route.idle.lock().unwrap().push(conn);
+        keep(&route.idle, conn);
         Ok(taken)
     }
 }
