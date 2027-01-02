@@ -109,6 +109,9 @@ struct FlakyState {
     streams: AtomicUsize,
     /// The requests of no bytes at offset 0 forwarded.
     probes: AtomicUsize,
+    /// Whether the server has seen the streams closed at its end fail, if the test says: the link
+    /// then keeps its ends to the client open until it has, rather than for `SERVER_FIRST`.
+    server_saw: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
 }
 
 impl Flaky {
@@ -128,6 +131,7 @@ impl Flaky {
             kill: watch::channel(0).0,
             streams: AtomicUsize::new(0),
             probes: AtomicUsize::new(0),
+            server_saw: Mutex::new(None),
         });
         let state = shared.clone();
         tokio::spawn(async move {
@@ -161,6 +165,11 @@ impl Flaky {
         self.shared.probes.load(Ordering::SeqCst)
     }
 
+    /// Keeps the client's end of a stream closed at the server's open until `saw` holds.
+    fn server_first_until(&self, saw: impl Fn() -> bool + Send + Sync + 'static) {
+        *self.shared.server_saw.lock().unwrap() = Some(Arc::new(saw));
+    }
+
     /// Closes every stream open now.
     fn kill(&self) {
         self.shared.kill.send_modify(|k| *k += 1);
@@ -192,7 +201,11 @@ async fn flaky_stream(mut down: TcpStream, link: &FlakyState) -> io::Result<()> 
     }
     // The server learns that the stream failed before the client does.
     drop(up);
-    tokio::time::sleep(SERVER_FIRST).await;
+    let saw = link.server_saw.lock().unwrap().clone();
+    match saw {
+        Some(saw) => until("the server saw its stream fail", || saw()).await,
+        None => tokio::time::sleep(SERVER_FIRST).await,
+    }
     ended
 }
 
@@ -484,9 +497,14 @@ async fn a_stripe_is_asked_for_at_most_four_times_and_only_while_the_deadline_le
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_stripes_of_many_arms_that_fail_at_once_share_one_probe_and_all_land() {
-    let server = ChunkServer::start("127.0.0.1:0").await.unwrap();
+    let server = Arc::new(ChunkServer::start("127.0.0.1:0").await.unwrap());
     let link = Flaky::to(server.addr).await;
     let (streams, arms) = (4, 12);
+    // Until the server has let go of the failed stripes' bytes, a stripe asked for again is out of
+    // range, which a stripe with no rate of the server's to judge by is not asked for after.
+    let s = server.clone();
+    let released = move || (1..=arms as u64).all(|u| in_flight(&s, u).unwrap_or(0) == 0);
+    link.server_first_until(released);
     let client = ChunkClient::new(streams);
     let big = lent(bytes(BIG, 10));
     let addr = link.addr.to_string();
@@ -506,14 +524,15 @@ async fn the_stripes_of_many_arms_that_fail_at_once_share_one_probe_and_all_land
     .await;
     until("every pull's wait made", || link.probes() >= arms).await;
     let before = link.probes();
-    // Every stream open now fails at once.
-    link.shared.hold.send_replace(false);
+    // Every stream open now fails at once, before a held stripe can land or be counted sent;
+    // the streams opened after carry their stripes whole.
     link.kill();
+    link.shared.hold.send_replace(false);
     let mut retried = Retried::default();
     for pull in pulls {
         let (got, r) = pull.await.unwrap();
-        assert!(got == slice(&big));
         let r = r.unwrap().retried;
+        assert!(got == slice(&big));
         retried.stripes += r.stripes;
         retried.attempts += r.attempts;
     }

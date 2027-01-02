@@ -254,6 +254,9 @@ struct State {
     arm: Option<Span>,
     /// The agent's CRC seconds when the relay started.
     crc_at_start: f64,
+    /// The chunks held from the start, in the order they were armed.
+    #[cfg(test)]
+    summed: Vec<usize>,
 }
 
 struct Reading {
@@ -637,6 +640,8 @@ impl Shared {
             let i = todo[k];
             st.crcs[i] = Some(crc);
             Span::mark(&mut st.sum, self.started.elapsed().as_secs_f64());
+            #[cfg(test)]
+            st.summed.push(i);
             self.arm(&mut st, [i]);
             self.complete_if_held(&mut st);
             self.changed.send_modify(|v| *v += 1);
@@ -735,6 +740,8 @@ impl Agent {
                 sum: None,
                 arm: None,
                 crc_at_start: self.crc_seconds(),
+                #[cfg(test)]
+                summed: Vec::new(),
             }),
             changed: watch::channel(0).0,
             tasks: Mutex::default(),
@@ -782,6 +789,12 @@ impl Agent {
 }
 
 impl Relay {
+    /// The chunks held from the start, in the order they were armed.
+    #[cfg(test)]
+    pub(crate) fn summed(&self) -> Vec<usize> {
+        self.shared.lock().summed.clone()
+    }
+
     /// Adds a source: the chunks this relay lacks are also read from `from`, whose grant for this
     /// relay is `grant` and whose agent is `peer`. A source added while the relay reads joins the
     /// running read, and no chunk window is read twice ([`crate::Posted::add_source`]); one added

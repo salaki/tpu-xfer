@@ -236,6 +236,12 @@ async fn a_warm_up_carries_traffic_over_every_stream_by_the_byte_count_and_leave
         "{}",
         warmed.seconds
     );
+    // The server counts a piece once its write returns, which can be after the client has read
+    // it.
+    until("the server counts what the warm-up took", || {
+        server.warmed_bytes() >= warmed.bytes
+    })
+    .await;
     assert_eq!(server.warmed_bytes(), warmed.bytes);
     // The streams are idle, open, and carry no more than they did: the stripes' and the arms'
     // counts are those of a client that has pulled nothing.
@@ -271,7 +277,12 @@ async fn a_warm_up_ends_at_its_seconds_between_requests_and_takes_a_request_a_st
         "{}",
         warmed.seconds
     );
-    assert_eq!(server.warmed_bytes(), 3 * WARM_REQUEST_BYTES + warmed.bytes);
+    let taken = 3 * WARM_REQUEST_BYTES + warmed.bytes;
+    until("the server counts what the warm-ups took", || {
+        server.warmed_bytes() >= taken
+    })
+    .await;
+    assert_eq!(server.warmed_bytes(), taken);
     // No bytes: nothing is asked of the server.
     let warmed = client.warm_up(&addr, token, 0, 60.0).await.unwrap();
     assert_eq!(warmed.bytes, 0);

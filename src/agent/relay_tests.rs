@@ -326,19 +326,11 @@ async fn a_held_root_arms_each_chunk_once_its_own_sum_is_taken_not_after_a_longe
     let root = Node::new("order", "root", &chunks, HELD, Some(&want));
     let a = Node::new("order", "a", &chunks, Role::Node, None);
     link(&root, &a, false);
-    // The chunks the root holds checked, and serves, the first time it serves any.
-    let first = tokio::time::timeout(T, async {
-        loop {
-            let held = root.info().held;
-            if !held.is_empty() {
-                return held;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    });
-    let first = first.await.expect("the root serves a chunk");
-    assert!(!first.contains(&0), "{first:?}");
     let ra = a.relay.done().await.unwrap();
+    // The order the root armed its chunks in, as it took their sums.
+    let summed = root.relay.summed();
+    assert_eq!(summed.len(), lens.len(), "{summed:?}");
+    assert_ne!(summed[0], 0, "{summed:?}");
     assert!(a.bytes() == want);
     let crcs: Vec<u32> = (0..chunks.count())
         .map(|i| crc32c::crc32c(part(&chunks, &want, i)))

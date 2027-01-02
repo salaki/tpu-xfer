@@ -18,7 +18,7 @@ Constraints that decide whether it fits: Linux x86_64 and CPython 3.12 or 3.13 o
 - [Python `tpu_xfer`](https://github.com/salaki/tpu-xfer/blob/main/README.md#python-tpu_xfer): every class, function and exception, with its arguments.
 - [Python `tpu_xfer_jax`](https://github.com/salaki/tpu-xfer/blob/main/README.md#python-tpu_xfer_jax): the HBM backend and the device checksum.
 - [Rust crate `tpu_xfer`](https://github.com/salaki/tpu-xfer/blob/main/README.md#rust-crate-tpu_xfer): the crate's items and modules.
-- [Usage rules](https://github.com/salaki/tpu-xfer/blob/main/README.md#usage-rules-010): memory lifetimes, strided descriptors, merging adjacent descriptors of KV-sized moves, and overlapping descriptors.
+- [Usage rules](https://github.com/salaki/tpu-xfer/blob/main/README.md#usage-rules-011): memory lifetimes, strided descriptors, merging adjacent descriptors of KV-sized moves, and overlapping descriptors.
 - [Python type stubs](https://github.com/salaki/tpu-xfer/blob/main/python/tpu_xfer/_native.pyi): the signatures of the compiled extension, shipped with the wheel.
 - [docs.rs](https://docs.rs/tpu-xfer): the crate's rustdoc.
 - [Rust quick start](https://github.com/salaki/tpu-xfer/blob/main/examples/quick_start.rs) and [more examples](https://github.com/salaki/tpu-xfer/tree/main/examples).

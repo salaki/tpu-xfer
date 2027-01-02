@@ -1,6 +1,6 @@
 [package]
 name = "tpu-xfer"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 # The toolchain `rust-toolchain.toml` pins.
 rust-version = "1.99.1"

@@ -4,6 +4,37 @@ All notable changes to tpu-xfer, newest first. The Python packages `tpu-xfer` an
 the Rust crate `tpu-xfer` share one version. Before 1.0, a minor version (0.1 to 0.2) may change
 the API.
 
+## 0.1.1 (2 January 2027)
+
+The first published release of the 0.1.0 changes below. The 0.1.0 Release run stopped at the Rust
+tests, so 0.1.0 is on neither PyPI nor crates.io.
+
+Fixed:
+- `Agent.revoke` (and `Agent::revoke` in Rust) reports a live grant of device memory as revoked.
+  When the grant's lending task ended between the revoke and its look at the task, the revoke
+  returned false, as for a grant that had ended.
+- Eleven of the crate's unit tests could fail on a CI runner, most often on one of 2 to 4 CPUs,
+  because each assumed an order that the scheduler does not promise:
+  - Two warm-up tests and two tests of arms consumed read the server's count of bytes sent, or of
+    arms left, as soon as the client had read the bytes. The server counts a write once the
+    write returns, which can be after the client has read it. The tests now wait for the count.
+  - A test of many clients' idle streams expected each client to hold a stream for each of its
+    two stripes. When the first stripe gives its stream back before the second takes one, the two
+    stripes share a stream. Each pull in the test is now of one stripe.
+  - Three tests of a source added to a read could see the read end before the source was added,
+    or before a source's failure: every byte was already armed. Each now leaves part of the read
+    unarmed until the step it tests has happened.
+  - A test of many stripes that fail at once let its held stripes go on before it broke their
+    streams, so a stripe could land whole or be counted sent, and it let the client see the
+    failure a fixed 30 ms after the server's end closed. A stripe asked for again before the
+    server has let go of its bytes is out of range, and is not asked for a third time. The test
+    now breaks the streams first, and lets the client see the failure once the server has let go.
+  - A test that a held root arms each chunk once its own sum is taken looked for the first chunks
+    armed by polling, and missed them when it was not scheduled in time. It now reads the order
+    the root armed the chunks in, which the relay records in test builds.
+  - The thread CPU-time test spun for 0.3 s of wall time and expected 0.2 s of CPU time, which a
+    loaded runner does not give one thread. The test now spins on the thread's own CPU clock.
+
 ## 0.1.0 (1 January 2027)
 
 New:

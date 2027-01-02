@@ -52,7 +52,9 @@ async fn the_idle_streams_of_many_clients_are_closed_at_both_ends_and_a_closed_o
     let server = ChunkServer::start("127.0.0.1:0").await.unwrap();
     let addr = server.addr.to_string();
     let (clients, streams) = (48u64, 4);
-    let n = 2 * MIN_STRIPE_BYTES;
+    // One stripe a pull: two stripes of a pull share a stream when the first gives it back before
+    // the second takes one, which leaves a stream kept from the round before untaken.
+    let n = MIN_STRIPE_BYTES;
     let pull_all = |round: u64| {
         let pulls = (0..clients).map(|k| {
             let uuid = round * clients + k + 1;
@@ -75,9 +77,9 @@ async fn the_idle_streams_of_many_clients_are_closed_at_both_ends_and_a_closed_o
         for pull in futures::future::join_all(pulls).await {
             pull.unwrap();
         }
-        // Each client holds a stream for its wait and one for each of its two stripes, at the
-        // server too, however many clients there are.
-        let held = 3 * clients.len();
+        // Each client holds a stream for its wait and one for its stripe, at the server too,
+        // however many clients there are.
+        let held = 2 * clients.len();
         assert_eq!(server.open_streams(), held, "round {round}");
         if round == 0 {
             // The server closes the streams that have been idle for longer than its clients
@@ -93,7 +95,7 @@ async fn the_idle_streams_of_many_clients_are_closed_at_both_ends_and_a_closed_o
     // The clients close what they hold, and forget the server, once the streams have been idle
     // for as long.
     for client in &clients {
-        assert_eq!(reap_peers(&client.peers, much_later()), 3);
+        assert_eq!(reap_peers(&client.peers, much_later()), 2);
         assert!(client.peers.lock().unwrap().is_empty());
     }
 }

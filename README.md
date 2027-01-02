@@ -106,7 +106,7 @@ pip install tpu-xfer-jax             # the HBM client on a CPU host, for tests (
 ```toml
 # Cargo.toml
 [dependencies]
-tpu-xfer = { version = "0.1.0", features = ["gcs"] }
+tpu-xfer = { version = "0.1.1", features = ["gcs"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -282,7 +282,7 @@ The rules that break code when missed:
   copies the slot, as `python/tests/test_tpu_xfer_jax.py` does.
 
 Where the rest is: [Quick start](#quick-start) for whole programs, which CI runs on CPU;
-[API](#api) for every class, function and Rust item; [Usage rules](#usage-rules-010) for memory
+[API](#api) for every class, function and Rust item; [Usage rules](#usage-rules-011) for memory
 lifetimes and overlapping descriptors; [Supported pairs](#supported-pairs) for what moves in one
 hop and what goes through a ring; [Known limits](#known-limits); and
 [docs.rs](https://docs.rs/tpu-xfer) for the crate's documentation.
@@ -295,7 +295,7 @@ The versions are pinned, and every dependency is a public release, from PyPI or 
 
 | What | Version | Pinned by |
 |---|---|---|
-| `tpu-xfer`, `tpu-xfer-jax` | 0.1.0 | `Cargo.toml` and each package's `pyproject.toml` |
+| `tpu-xfer`, `tpu-xfer-jax` | 0.1.1 | `Cargo.toml` and each package's `pyproject.toml` |
 | `jax`, `jaxlib` | 0.12.1, exactly | `packages/tpu-xfer-jax/pyproject.toml`, checked at import (`PINS`) |
 | `libtpu` | 0.0.53.1, exactly | the `tpu` extra of `tpu-xfer-jax`, checked at import where installed |
 | Python | 3.12, 3.13 | `requires-python`; the wheel is abi3 |
@@ -553,7 +553,7 @@ Public modules:
 | `transform` | The transform stage's extension point: the `Transform` trait (`apply(index, input, output)`), its `TransformError`, and `Zstd`, which decodes a zstd frame into a destination descriptor of exactly the decoded length |
 | `topology` | The host as sysfs gives it: `Topology`, NUMA `Node`s and their CPUs, TPU `Device`s, `Nic`s and `NicKind` |
 
-### Usage rules (0.1.0)
+### Usage rules (0.1.1)
 
 These hold in Python and in Rust:
 - **A request has one post in flight at a time.** A post while an earlier post of the same request
@@ -1307,7 +1307,7 @@ author from `CITATION.cff`.
 @software{tpu_xfer,
   title   = {tpu-xfer: A Data-Movement Library for TPU Hosts},
   author  = {nicko},
-  version = {0.1.0},
+  version = {0.1.1},
   url     = {https://github.com/salaki/tpu-xfer},
   year    = {2026},
 }

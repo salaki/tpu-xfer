@@ -136,12 +136,14 @@ async fn a_source_added_part_way_reads_only_the_descriptors_not_landed_or_in_fli
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_source_added_while_the_first_has_every_descriptor_in_flight_reads_none_again() {
+async fn a_source_added_while_the_first_has_descriptors_in_flight_reads_none_of_them_again() {
     let s = Setup::new();
     let (a, b) = (small("a"), small("b"));
     let first = Late::new(&a, &s.want);
     let (_rb, gb) = full(&b, &s.want);
-    first.arm(0..N);
+    // Every descriptor but the last, which only the added source has, so that the read cannot
+    // end before the source is added.
+    first.arm(0..N - 1);
     let posted = s.post(&first, None);
     posted.add_source(vec![(s.peer(&b), gb)]).unwrap();
     let report = posted.done().await.unwrap();
@@ -150,6 +152,7 @@ async fn a_source_added_while_the_first_has_every_descriptor_in_flight_reads_non
         panic!("{report:?}")
     };
     assert_eq!(ra.descs + rb.descs, N, "{report:?}");
+    assert!(rb.descs >= 1, "{report:?}");
     let (from_a, from_b) = (sent(&a).await, sent(&b).await);
     assert_eq!(from_a + from_b, N as u64 * COPY, "a window was read twice");
 }
@@ -159,13 +162,17 @@ async fn a_source_added_as_the_first_fails_takes_over_its_pending_descriptors() 
     let s = Setup::new();
     let (a, b) = (small("a"), small("b"));
     let first = Late::new(&a, &s.want);
-    let (_rb, gb) = full(&b, &s.want);
+    // A copy that arms nothing until the first has failed, so that it cannot end the read before.
+    let lb = Late::new(&b, &s.want);
     let posted = s.post(&first, None);
     first.arm(0..3);
     landed(&posted, 3).await;
     // The new source is taken in before the failure of the first is, whichever the run sees first.
-    posted.add_source(vec![(s.peer(&b), gb)]).unwrap();
+    posted
+        .add_source(vec![(s.peer(&b), lb.grant.clone())])
+        .unwrap();
     posted.fail_source(0, "its process died").unwrap();
+    lb.arm(0..N);
     let report = posted.done().await.unwrap();
     assert!(s.landed());
     let [ra, rb] = &report.sources[..] else {
@@ -241,15 +248,26 @@ async fn an_added_source_can_be_failed_at_once_by_its_index() {
     let s = Setup::new();
     let (a, b, c) = (small("a"), small("b"), small("c"));
     let first = Late::new(&a, &s.want);
-    let (_rb, gb) = full(&b, &s.want);
-    let (_rc, gc) = full(&c, &s.want);
+    // Copies that arm nothing until the test says, so that no source ends the read before c
+    // is added.
+    let (lb, lc) = (Late::new(&b, &s.want), Late::new(&c, &s.want));
     let posted = s.post(&first, None);
-    let ib = posted.add_source(vec![(s.peer(&b), gb)]).unwrap();
-    let ic = posted.add_source(vec![(s.peer(&c), gc)]).unwrap();
+    let ib = posted
+        .add_source(vec![(s.peer(&b), lb.grant.clone())])
+        .unwrap();
+    let ic = posted
+        .add_source(vec![(s.peer(&c), lc.grant.clone())])
+        .unwrap();
     assert_eq!((ib, ic), (1, 2));
     posted.fail_source(ib, "gone").unwrap();
-    posted.done().await.unwrap();
+    lb.arm(0..N);
+    lc.arm(0..N);
+    let report = posted.done().await.unwrap();
     assert!(s.landed());
+    let [ra, rb, rc] = &report.sources[..] else {
+        panic!("{report:?}")
+    };
+    assert_eq!((ra.descs, rb.descs, rc.descs), (0, 0, N), "{report:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

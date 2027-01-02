@@ -1792,8 +1792,19 @@ impl Agent {
         if grant.agent != self.0.name {
             return false;
         }
-        let rec = self.0.grants.lock().unwrap().remove(&grant.id);
-        rec.is_some_and(|rec| self.0.end_grant(rec))
+        let (rec, lending) = {
+            let mut grants = self.0.grants.lock().unwrap();
+            let rec = grants.remove(&grant.id);
+            // Told under the table's lock, which a lending task looks for the grant under before
+            // it arms a span: a task that has ended by then has armed each span it lends, and
+            // end_grant disarms them. Told after the lock, the task could have found the grant
+            // gone, armed nothing and ended, and the live grant would be taken for ended.
+            let lending = (rec.as_ref().and_then(|r| r.lending.as_ref()))
+                .is_some_and(|l| l.send(true).is_ok());
+            (rec, lending)
+        };
+        let ended = rec.is_some_and(|rec| self.0.end_grant(rec));
+        ended || lending
     }
 
     /// Plans a request from `src` to `dst`, at most one side a peer's: the destination's
@@ -6861,7 +6872,13 @@ mod tests {
         // Each descriptor read from one source left its arm at the other, and one held its arm
         // at both.
         let armed = |x: &Agent| x.0.data.as_ref().unwrap().armed();
-        assert_eq!(armed(&a) + armed(&b), 2 * COPIES - read);
+        // A server consumes an arm once the write of its last stripe returns, which can be after
+        // the reader has landed the stripe.
+        let t0 = Instant::now();
+        while armed(&a) + armed(&b) != 2 * COPIES - read {
+            assert!(t0.elapsed() < T, "{} arms", armed(&a) + armed(&b));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let mut opts = ReqOpts::new(T);
         opts.have = vec![COPIES];
         let r = dst.request(

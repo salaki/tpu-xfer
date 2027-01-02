@@ -1,6 +1,6 @@
 [project]
 name = "tpu-xfer"
-version = "0.1.0"
+version = "0.1.1"
 description = "Moves large buffers (weights, KV caches, checkpoints) between TPU HBM, host memory, local disk, GCS and peer hosts, with checksums and no daemon. Imports no jax; the HBM client is tpu-xfer-jax"
 readme = "README.md"
 requires-python = ">=3.12,<3.14"

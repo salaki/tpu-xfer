@@ -2469,7 +2469,9 @@ mod tests {
         let (head, r) = part(0, cut).await;
         r.unwrap();
         assert!(head == want[..cut]);
-        assert_eq!(server.armed(), 0);
+        // The server consumes the arm once the write of its last stripe returns, which can be
+        // after the client has read the stripe.
+        retry_tests::until("the arm is consumed", || server.armed() == 0).await;
         let (_, again) = part(0, 1).await;
         assert!(matches!(again, Err(PullError::Refused)), "{again:?}");
     }
@@ -2927,25 +2929,38 @@ mod tests {
     #[test]
     fn a_threads_cpu_time_is_counted_once_recorded() {
         let cpu = Arc::new(ThreadCpu::default());
+        let (spun_tx, spun) = std::sync::mpsc::channel::<()>();
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let spin = {
             let cpu = cpu.clone();
             std::thread::spawn(move || {
                 cpu.record();
-                let t0 = std::time::Instant::now();
+                // Spins to 0.3 s of the thread's own CPU time, not of wall time: on a loaded
+                // host, 0.3 s of wall time can be far less CPU time.
+                let own = || {
+                    let mut t = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    };
+                    // SAFETY: t is a valid timespec to write.
+                    assert_eq!(
+                        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) },
+                        0
+                    );
+                    t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
+                };
                 let mut x = 0u64;
-                while t0.elapsed() < Duration::from_millis(300) {
+                while own() < 0.3 {
                     x = std::hint::black_box(x.wrapping_add(1));
                 }
+                spun_tx.send(()).unwrap();
                 // Held alive until its time is read.
                 let _ = rx.recv();
             })
         };
-        let t0 = std::time::Instant::now();
-        while cpu.seconds() < 0.2 {
-            assert!(t0.elapsed() < Duration::from_secs(10), "{}", cpu.seconds());
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        spun.recv().unwrap();
+        let seconds = cpu.seconds();
+        assert!(seconds >= 0.2, "{seconds}");
         tx.send(()).unwrap();
         spin.join().unwrap();
     }
